@@ -1,12 +1,18 @@
 // ============================================================
 // ATK ESP32S3 BOX · 股票前景分析器
 // ------------------------------------------------------------
-// M1：日 K 线 + 趋势动量分 + 中文排名表
-//   - 行情快照：腾讯 qt.gtimg.cn（明文 HTTP）
-//   - 日 K 线  ：新浪 → 东财（明文 HTTP）
-//   - 基准     ：沪深300 近 60 日涨幅，用于相对强弱修正
-//   - 打分     ：均线结构 30% + 近60日 25% + 年初至今 25% + 回撤 20%
-//   - 中文     ：接口给 GBK，入口转 UTF-8，屏上走 LovyanGFX 自带 efontCN_16
+// M2：完整六维打分
+//   成长性 0.22 / 趋势动量 0.20 / 盈利能力 0.15
+//   估值   0.15 / 赛道景气 0.15 / 财务质量 0.13
+//
+// 数据链路（全部明文 HTTP）
+//   行情快照  腾讯 qt.gtimg.cn              1 次 / 全市场
+//   日 K 线   新浪 -> 东财                  1 次 / 只
+//   财务指标  东财 F10（只取 13 字段）      1 次 / 只
+//   一致预期  东财 RESPREDICT（行业/概念）  1 次 / 只
+//   估值快照  东财 VALUEANALYSIS（PEG）     1 次 / 只
+//
+// 中文：接口给 GBK，入口转 UTF-8，屏幕走 LovyanGFX 内置 efontCN_16
 //
 // 按键：K0 短按刷新 / K0 长按3秒重配网 / K1 下页 / K2 上页
 // ============================================================
@@ -23,6 +29,8 @@
 #include "gbk_text.h"
 #include "kline.h"
 #include "scoring.h"
+#include "score6.h"
+#include "em_fin.h"
 
 LGFX lcd;
 XL9555 atk_io;
@@ -35,13 +43,18 @@ static uint16_t C_BAR, C_DIM, C_UP, C_DOWN, C_FLAT, C_WARN;
 #define FONT      (&fonts::efontCN_16)
 #define ROWS      7           // 每页行数
 #define ROW_H     24
+// 表头带 30..51，表格 52..219，首尾相接不留空行
+#define HEAD_Y    30
+#define HEAD_H    22
 #define TAB_Y     52
+#define FOOT_Y    220
 
 struct Result {
-    char  name[40] = {0};     // UTF-8，最多 4 个汉字（12 字节）+ 结尾
-    float px = NAN, pct = NAN, score = NAN;
-    float ret60 = NAN, ytd = NAN, dd = NAN;
-    bool  ok = false;
+    char     name[40] = {0};      // UTF-8，最多 4 个汉字
+    float    px = NAN, pct = NAN;
+    float    ret60 = NAN, ytd = NAN, dd = NAN;
+    DimScores dim;
+    bool     ok = false;
 };
 
 static Result   res[WATCH_N];
@@ -51,6 +64,8 @@ static int      pageNum = 1;
 static float    benchRet = NAN;
 static uint32_t costMs = 0;
 static int      okN = 0;
+
+static StockFin sFin;                 // 复用，避免每只都在栈上开 900 字节
 
 // ------------------------------------------------------------ 小工具 ---
 
@@ -74,36 +89,41 @@ static String nthField(const String &s, int n) {
     return String();
 }
 
+static const char *marketOf(const char *sym) {
+    if (sym[0] == 's' && sym[1] == 'h') return "SH";
+    if (sym[0] == 'b' && sym[1] == 'j') return "BJ";
+    return "SZ";
+}
+
 // ---------------------------------------------------------------- 绘制 ---
 
-// 左上角对齐
 static void text(int x, int y, const char *s, uint16_t fg, uint16_t bg) {
     lcd.setTextColor(fg, bg);
     lcd.drawString(s, x, y, FONT);
 }
 
-// 右边界对齐（数字列用，位数不同也能对齐）
+// 右边界对齐（数字列用，位数不同也能靠齐）
 static void textR(int xRight, int y, const char *s, uint16_t fg, uint16_t bg) {
     lcd.setTextColor(fg, bg);
     lcd.drawString(s, xRight - lcd.textWidth(s, FONT), y, FONT);
 }
 
 static void drawTitle() {
-    lcd.fillRect(0, 0, 320, 30, C_BAR);
+    lcd.fillRect(0, 0, 320, HEAD_Y, C_BAR);
     text(8, 7, "股票前景", TFT_WHITE, C_BAR);
 
-    char buf[40];
+    char buf[48];
     snprintf(buf, sizeof(buf), "%lus %s %d/%d", (unsigned long)(costMs / 1000),
              http.forceHttps ? "HTTPS" : "HTTP", pageIdx + 1, pageNum);
     textR(312, 7, buf, C_DIM, C_BAR);
 }
 
 static void drawHeadRow() {
-    lcd.fillRect(0, 32, 320, 18, TFT_BLACK);
-    text(24, 32, "名称", C_DIM, TFT_BLACK);
-    textR(152, 32, "评分", C_DIM, TFT_BLACK);
-    textR(236, 32, "涨跌", C_DIM, TFT_BLACK);
-    textR(312, 32, "代码", C_DIM, TFT_BLACK);
+    lcd.fillRect(0, HEAD_Y, 320, HEAD_H, TFT_BLACK);
+    text(24, HEAD_Y + 3, "名称", C_DIM, TFT_BLACK);
+    textR(150, HEAD_Y + 3, "评分", C_DIM, TFT_BLACK);
+    textR(232, HEAD_Y + 3, "涨跌", C_DIM, TFT_BLACK);
+    textR(312, HEAD_Y + 3, "现价", C_DIM, TFT_BLACK);
 }
 
 static void drawRow(int r, int rank, int i) {
@@ -119,23 +139,29 @@ static void drawRow(int r, int rank, int i) {
 
     if (q.name[0]) text(24, ty, q.name, TFT_WHITE, TFT_BLACK);
 
-    if (isnan(q.score)) {
-        textR(152, ty, "--", C_DIM, TFT_BLACK);
+    if (isnan(q.dim.total)) {
+        textR(150, ty, "--", C_DIM, TFT_BLACK);
     } else {
-        uint16_t col = (q.score >= 70) ? C_UP : (q.score >= 60 ? C_WARN : C_FLAT);
-        snprintf(buf, sizeof(buf), "%.1f", q.score);
-        textR(152, ty, buf, col, TFT_BLACK);
+        uint16_t col = (q.dim.total >= 70) ? C_UP : (q.dim.total >= 60 ? C_WARN : C_FLAT);
+        snprintf(buf, sizeof(buf), "%.1f", q.dim.total);
+        textR(150, ty, buf, col, TFT_BLACK);
     }
 
     if (isnan(q.pct)) {
-        textR(236, ty, "--", C_DIM, TFT_BLACK);
+        textR(232, ty, "--", C_DIM, TFT_BLACK);
     } else {
         uint16_t col = (q.pct > 0.0005f) ? C_UP : (q.pct < -0.0005f ? C_DOWN : C_FLAT);
         snprintf(buf, sizeof(buf), "%+.1f%%", q.pct);
-        textR(236, ty, buf, col, TFT_BLACK);
+        textR(232, ty, buf, col, TFT_BLACK);
     }
 
-    textR(312, ty, WATCH[i], C_DIM, TFT_BLACK);
+    if (isnan(q.px)) {
+        textR(312, ty, "--", C_DIM, TFT_BLACK);
+    } else {
+        uint16_t col = (q.pct > 0.0005f) ? C_UP : (q.pct < -0.0005f ? C_DOWN : C_FLAT);
+        snprintf(buf, sizeof(buf), "%.2f", q.px);
+        textR(312, ty, buf, col, TFT_BLACK);
+    }
 }
 
 static void drawTable() {
@@ -148,27 +174,34 @@ static void drawTable() {
     }
 }
 
+// 一次性清掉「表头 + 表格」整块。M1 里表头填到 y=49、表格从 y=52 起，
+// 中间 50-51 两行没人擦，开机时画在 y=44 的 PSRAM 那行字就留了两行残影。
+static void clearBody() {
+    lcd.fillRect(0, HEAD_Y, 320, FOOT_Y - HEAD_Y, TFT_BLACK);
+}
+
 static void drawFooter() {
-    lcd.fillRect(0, 220, 320, 20, TFT_BLACK);
-    text(6, 222, "K0刷新 K1下页 K2上页", C_DIM, TFT_BLACK);
+    lcd.fillRect(0, FOOT_Y, 320, 20, TFT_BLACK);
+    text(6, FOOT_Y + 2, "K0刷新 K1下页 K2上页", C_DIM, TFT_BLACK);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d/%d", okN, WATCH_N);
-    textR(312, 222, buf, C_DIM, TFT_BLACK);
+    textR(312, FOOT_Y + 2, buf, C_DIM, TFT_BLACK);
 }
 
 static void drawProgress(int done, const char *label) {
-    lcd.fillRect(0, 220, 320, 20, TFT_BLACK);
+    lcd.fillRect(0, FOOT_Y, 320, 20, TFT_BLACK);
     char buf[24];
     snprintf(buf, sizeof(buf), "%s %d/%d", label, done, WATCH_N);
-    text(6, 222, buf, C_DIM, TFT_BLACK);
-    lcd.fillRect(110, 228, 200, 5, lcd.color565(40, 40, 44));
-    int w = 200 * done / WATCH_N;
-    if (w > 0) lcd.fillRect(110, 228, w, 5, C_BAR);
+    text(6, FOOT_Y + 2, buf, C_DIM, TFT_BLACK);
+    lcd.fillRect(116, FOOT_Y + 8, 196, 5, lcd.color565(40, 40, 44));
+    int w = 196 * done / WATCH_N;
+    if (w > 0) lcd.fillRect(116, FOOT_Y + 8, w, 5, C_BAR);
 }
 
 // ------------------------------------------------------------ 数据抓取 ---
 
-static void fetchSnapshot() {
+// 快照：name / px / pct / pe / pb 一次拿全
+static void fetchSnapshot(float *peArr, float *pbArr) {
     String url = "http://qt.gtimg.cn/q=";
     for (int i = 0; i < WATCH_N; i++) {
         if (i) url += ",";
@@ -190,11 +223,14 @@ static void fetchSnapshot() {
         int idx = findWatch(sym);
         if (idx >= 0 && (q2 - q1) > 100) {
             String c = r.body.substring(q1 + 2, q2);
-            // 名称：GBK -> UTF-8，最多 4 个汉字
             gbkToUtf8(nthField(c, 1), res[idx].name, sizeof(res[idx].name), 4);
             float px = nthField(c, 3).toFloat();
             if (px > 0) res[idx].px = px;
             res[idx].pct = nthField(c, 32).toFloat();
+            float pe = nthField(c, 39).toFloat();
+            float pb = nthField(c, 46).toFloat();
+            peArr[idx] = (pe > 0) ? pe : NAN;
+            pbArr[idx] = (pb > 0) ? pb : NAN;
         }
         pos = q2 + 1;
     }
@@ -203,7 +239,7 @@ static void fetchSnapshot() {
 static void sortByScore() {
     for (int i = 0; i < WATCH_N; i++) order[i] = i;
     std::sort(order, order + WATCH_N, [](int a, int b) {
-        float sa = res[a].score, sb = res[b].score;
+        float sa = res[a].dim.total, sb = res[b].dim.total;
         bool na = isnan(sa), nb = isnan(sb);
         if (na && nb) return a < b;
         if (na) return false;
@@ -214,8 +250,10 @@ static void sortByScore() {
 
 static void refreshAll() {
     uint32_t t0 = millis();
-    drawProgress(0, "refresh");
+    clearBody();
+    drawProgress(0, "bench");
 
+    // ---- 基准指数 ----
     benchRet = NAN;
     {
         KBars b;
@@ -226,30 +264,57 @@ static void refreshAll() {
         }
     }
 
-    fetchSnapshot();
+    // ---- 快照（全市场一次）+ PE/PB 分位 ----
+    static float peArr[WATCH_N], pbArr[WATCH_N];
+    static float pePct[WATCH_N], pbPct[WATCH_N];
+    for (int i = 0; i < WATCH_N; i++) {
+        peArr[i] = NAN;
+        pbArr[i] = NAN;
+    }
+    fetchSnapshot(peArr, pbArr);
 
+    // 分位在本组 58 只内计算，与 PC 版 peer_ctx 的口径一致
+    pctileOf(peArr, WATCH_N, pePct);
+    pctileOf(pbArr, WATCH_N, pbPct);
+
+    // ---- 逐只：K线 + 财务 + 打分 ----
     okN = 0;
     for (int i = 0; i < WATCH_N; i++) {
-        res[i].score = NAN;
+        res[i].dim = DimScores();
         res[i].ok = false;
 
         KBars b;
-        if (fetchKline(http, WATCH[i], b)) {
-            KStats st;
-            computeStats(b, st);
-            res[i].ret60 = st.ret60;
-            res[i].ytd   = st.ytd;
-            res[i].dd    = st.dd;
-            if (isnan(res[i].px)) res[i].px = st.px;
-
-            float rel = (!isnan(st.ret60) && !isnan(benchRet))
-                            ? st.ret60 - benchRet : NAN;
-            res[i].score = scoreMomentum(st, rel);
-            res[i].ok = !isnan(res[i].score);
-            if (res[i].ok) okN++;
+        if (!fetchKline(http, WATCH[i], b)) {
+            drawProgress(i + 1, "kline");
+            continue;
         }
-        drawProgress(i + 1, "kline");
-        delay(25);
+        KStats st;
+        computeStats(b, st);
+        res[i].ret60 = st.ret60;
+        res[i].ytd   = st.ytd;
+        res[i].dd    = st.dd;
+        if (isnan(res[i].px)) res[i].px = st.px;
+
+        float rel = (!isnan(st.ret60) && !isnan(benchRet)) ? st.ret60 - benchRet : NAN;
+
+        // 财务三接口（失败不影响动量维度，其余维度自然降权）
+        fetchAllFin(http, String(WATCH[i] + 2), marketOf(WATCH[i]),
+                    peArr[i], pbArr[i], sFin);
+        sFin.m.pePct = pePct[i];
+        sFin.m.pbPct = pbPct[i];
+
+        res[i].dim = scoreAll(sFin.m, st, rel, sFin.industry, sFin.concepts);
+
+        // ST/*ST 风险警示股：综合分压到中性以下
+        if (strstr(res[i].name, "ST") && res[i].dim.total > 54.0f) {
+            res[i].dim.total = 54.0f;
+        }
+
+        res[i].ok = !isnan(res[i].dim.total);
+        if (res[i].ok) okN++;
+
+        drawProgress(i + 1, "score");
+        delay(20);
     }
 
     sortByScore();
@@ -257,6 +322,7 @@ static void refreshAll() {
     if (pageIdx >= pageNum) pageIdx = 0;
     costMs = millis() - t0;
 
+    clearBody();
     drawTitle();
     drawHeadRow();
     drawTable();
@@ -323,7 +389,7 @@ void setup() {
     lcd.fillScreen(TFT_BLACK);
     lcd.setFont(FONT);
 
-    lcd.fillRect(0, 0, 320, 30, C_BAR);
+    lcd.fillRect(0, 0, 320, HEAD_Y, C_BAR);
     text(8, 7, "股票前景", TFT_WHITE, C_BAR);
 
     char buf[64];
@@ -346,7 +412,6 @@ void setup() {
     }
     text(8, 68, WiFi.localIP().toString().c_str(), C_DIM, TFT_BLACK);
 
-    drawHeadRow();
     refreshAll();
 }
 
