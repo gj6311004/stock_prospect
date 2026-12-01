@@ -318,11 +318,12 @@ static void drawDetail() {
 static bool loadKlineData(int idx) {
     const char *sym = WATCH[idx];
     uint32_t key = 0;
-    if (cacheReadKline(sym, kbars, key)) return true;
+    QfqSet fac = {};
+    if (cacheReadKline(sym, kbars, key, &fac)) return true;
 
     // 直接抓到 kbars：失败时调用方会把 n 清 0 显示"数据不足"，
     // 不必再开一份 5.7KB 的中转缓冲
-    if (fetchKline(http, sym, kbars)) {
+    if (fetchKline(http, sym, kbars, &fac)) {
         if (gDayKey) cacheWriteKline(sym, kbars, gDayKey, true);
         return true;
     }
@@ -415,11 +416,12 @@ static int getKline(const char *sym, KBars &b) {
     static KBars nb;                  // 1.6KB，别放栈上
 
     uint32_t key = 0;
-    bool has = cacheReadKline(sym, b, key);
+    QfqSet fac = {};
+    bool has = cacheReadKline(sym, b, key, &fac);
     bool fresh = has && gDayKey && key == gDayKey && !gSession;
     if (fresh && !gForce) return SRC_CACHE;
 
-    if (fetchKline(http, sym, nb)) {
+    if (fetchKline(http, sym, nb, &fac)) {
         b = nb;
         // 交易时段内当日那根还在变，必须覆盖
         if (gDayKey) cacheWriteKline(sym, b, gDayKey, true);

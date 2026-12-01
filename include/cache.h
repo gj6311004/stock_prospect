@@ -33,7 +33,9 @@
 // v3：加了 day，为了"365 天"档按自然日截窗口。
 // v4：K 线改成前复权（东财 fqt=1）。旧缓存是不复权，除权股会算出假跌幅，
 //     必须整体作废重抓，否则要等到明天才会自己换过来。
-#define KLINE_VER   4
+// v5：主源换回新浪（东财限流会挂起，太慢），前复权改由新浪 qfq.js 因子换算。
+//     v4 那一版若东财失败过，盘里可能混着不复权的记录，所以再清一次。
+#define KLINE_VER   5
 
 static bool gFsOk = false;
 
@@ -158,6 +160,9 @@ static inline bool cacheWriteFin(const char *code, const FinFacts &in,
 
 // -------------------------------------------------------- K 线缓存 ---
 // 320 根 × (4 个价格 × 4B + 年/月/日 3B) ≈ 6.0KB / 只
+//
+// 顺带存一份前复权因子表：它跟 K 线的有效期不同（因子 30 天，K 线按天），
+// 所以要能"K 线已经过期、因子还能用"地读出来，别一起作废。
 
 struct KFile {
     CacheHead h;
@@ -169,19 +174,32 @@ struct KFile {
     uint8_t   year[KLINE_MAX];
     uint8_t   mon[KLINE_MAX];
     uint8_t   day[KLINE_MAX];
+    uint32_t  facDay;                  // 因子拉取日（自 1970 的天数），0=未知
+    uint8_t   facN;
+    uint8_t   _pad[3];
+    QfqFac    fac[QFQ_KEEP];
 };
 
-static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey) {
+static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey,
+                                  QfqSet *qfq = nullptr) {
     if (!gFsOk) return false;
-    static KFile kf;                    // 5.7KB，不放 loop 栈上
+    static KFile kf;                    // 6.1KB，不放 loop 栈上
     File f = LittleFS.open(klinePath(sym), "r");
     if (!f) return false;
 
-    bool ok = f.read((uint8_t *)&kf, sizeof(kf)) == sizeof(kf) &&
-              kf.h.magic == CACHE_MAGIC && kf.h.ver == KLINE_VER &&
-              kf.n > 0 && kf.n <= KLINE_MAX;
+    bool rd = f.read((uint8_t *)&kf, sizeof(kf)) == sizeof(kf) &&
+              kf.h.magic == CACHE_MAGIC && kf.h.ver == KLINE_VER;
     f.close();
-    if (!ok) return false;
+    if (!rd) return false;
+
+    // 因子先给：K 线可能已经过期，因子还有效
+    if (qfq) {
+        qfq->n   = (kf.facN <= QFQ_KEEP) ? kf.facN : 0;
+        qfq->day = kf.facDay;
+        if (qfq->n > 0) memcpy(qfq->f, kf.fac, sizeof(QfqFac) * qfq->n);
+    }
+
+    if (kf.n <= 0 || kf.n > KLINE_MAX) return false;
 
     out.n = kf.n;
     memcpy(out.open,  kf.open,  sizeof(float) * kf.n);
@@ -225,6 +243,11 @@ static inline bool cacheWriteKline(const char *sym, const KBars &b,
     memcpy(kf.year,  b.year,  b.n);
     memcpy(kf.mon,   b.mon,   b.n);
     memcpy(kf.day,   b.day,   b.n);
+    kf.facDay = gQfq.day;
+    kf.facN   = (uint8_t)gQfq.n;
+    memset(kf._pad, 0, sizeof(kf._pad));
+    memset(kf.fac,  0, sizeof(kf.fac));
+    if (gQfq.n > 0) memcpy(kf.fac, gQfq.f, sizeof(QfqFac) * gQfq.n);
 
     File f = LittleFS.open(p, "w");
     if (!f) return false;

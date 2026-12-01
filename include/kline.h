@@ -2,9 +2,18 @@
 // ============================================================
 // 日 K 线抓取与指标计算
 //
-// 源序: 个股 东财 fqt=1 前复权(~0.21s) → 新浪 不复权(兜底, ~0.19s)
-//       指数 新浪先行（无除权，两者等价）
-// 腾讯 ifzq 走明文会 302 跳转，这里不用它；它的 qfq 口径与东财 fqt=1 一致。
+// 源序: 新浪 K 线(不复权, ~0.17s) → 只有在检测到除权时才补一张
+//       新浪前复权因子表(qfq.js, 675 字节, ~0.20s) 做换算
+//       两条都不成时，才落到东财 fqt=1(前复权)
+//
+// 前复权是必须的：除权日会出现"假跌"。乐鑫科技 2026 年 10 转 4，
+// 除权基准 170.00 → 121.07，不复权口径下年初至今算成 -3.2%，
+// 真实是 +35.9%，趋势分差 11.7 分（79.8 vs 91.5）。
+//
+// 为什么不用东财当主源：东财限流很凶，连接会直接挂起（返回空包），
+// 每只白等一次超时才退到别的源，58 只就慢得肉眼可见。
+// 新浪的不复权 K 线 + 它自己的复权因子，还原出来与腾讯 qfq 完全一致
+// （乐鑫 ytd +35.87% / 回撤 -6.61%，逐位对得上），却只要 0.17s。
 //
 // 320 根 × (开/高/低/收 4×4B + 年/月/日 3B) ≈ 6.0KB。
 // 打分只用 close；开高低是给 K 线页画蜡烛的，同一份响应里本来就有，
@@ -15,6 +24,7 @@
 // ============================================================
 #include <Arduino.h>
 #include <math.h>
+#include <time.h>
 #include "net_http.h"
 
 #define KLINE_MAX 320
@@ -131,35 +141,104 @@ static inline int parseEmKline(const String &body, KBars &out) {
     return out.n;
 }
 
+// ---------------------------------------------------- 新浪前复权因子 ---
+// 新浪除了 K 线，还单独给一张复权因子表，只有几百字节：
+//
+//   var sh688018qfq={"total":8,"data":[
+//       {"d":"2026-06-05","f":"1.0000000000000000"},
+//       {"d":"2025-06-04","f":"1.4041633526690000"},
+//       {"d":"2024-05-16","f":"1.9671182652457000"}, ...]}
+//
+// 语义：对日期 D，取 d <= D 里最大的那条，前复权价 = 原价 / f。
+// 乐鑫 10 转 4 那次正好是 1.404163，170.00 / 1.404163 = 121.07。
+//
+// 表本身是降序的（最近一次除权在前），所以查找时"第一个 d <= date
+// 的条目"就是答案，不用排序。最后一条是 1900-01-01 的哨兵。
+
+struct QfqFac { int d; float f; };     // d = YYYYMMDD
+#define QFQ_MAX  32                    // 解析时的上限
+#define QFQ_KEEP 8                     // 真正落盘的条数，够覆盖 320 个交易日
+
+// 最近一次 fetchKline 用到的因子表，供 cacheWriteKline 连带存盘。
+// day 存的是"自 1970 的天数"（不是 YYYYMMDD），用来判断是否过期。
+struct QfqSet {
+    int      n;
+    uint32_t day;
+    QfqFac   f[QFQ_KEEP];
+};
+
+static QfqSet gQfq = {};
+
+// 因子超过 30 天就重取：除权不常有，但拖太久会漏掉新的那次。
+// 时间不可知（NTP 没同步）时不判过期，否则每次开机都白拉一遍。
+static inline bool qfqStale(uint32_t day) {
+    if (day == 0) return false;
+    uint32_t now = (uint32_t)(time(nullptr) / 86400);
+    if (now < 20000) return false;
+    return now > day && (now - day) > 30;
+}
+
+static inline int parseQfq(const String &body, QfqFac *t, int maxN) {
+    int pos = body.indexOf("\"data\"");
+    if (pos < 0) return 0;
+    const char *p = body.c_str();
+    int n = 0;
+    while (n < maxN) {
+        int d1 = body.indexOf("\"d\":\"", pos);
+        if (d1 < 0) break;
+        int f1 = body.indexOf("\"f\":\"", d1);
+        if (f1 < 0) break;
+        // "2026-06-05" -> 20260605（atoi 遇 '-' 自然截止）
+        int ymd = atoi(p + d1 + 5) * 10000 + atoi(p + d1 + 10) * 100 + atoi(p + d1 + 13);
+        float f = strtof(p + f1 + 5, nullptr);
+        if (ymd > 19000101 && f > 0) {          // 顺带滤掉格式不对的广告插页
+            t[n].d = ymd;
+            t[n].f = f;
+            n++;
+        }
+        pos = f1 + 5;
+    }
+    return n;
+}
+
+static inline float qfqFactor(const QfqFac *t, int n, int ymd) {
+    for (int i = 0; i < n; i++)
+        if (t[i].d <= ymd) return t[i].f;
+    return 1.0f;
+}
+
+static inline void applyQfq(KBars &b, const QfqFac *t, int n) {
+    for (int i = 0; i < b.n; i++) {
+        int ymd = (2000 + b.year[i]) * 10000 + b.mon[i] * 100 + b.day[i];
+        float f = qfqFactor(t, n, ymd);
+        if (f <= 0.0f || fabsf(f - 1.0f) < 0.0001f) continue;
+        b.open[i] /= f;
+        b.high[i] /= f;
+        b.low[i]  /= f;
+        b.close[i] /= f;
+    }
+}
+
+// 有没有除权迹象：单日跌超 8.5% 在 A 股只可能是除权除息或跌停。
+// 跌停的跌幅是"整数档"（主板 -10%、创业/科创 -20%，四舍五入到分只有几分钱抖动），
+// 而除权是任意小数（10 转 4 是 -28.8%），据此把跌停排掉 ——
+// 不排的话 58 只里能有三四十只在回调日误报，每次刷新白跑 6~8 秒。
+// 真除权恰好落在 -10% 这种概率极低，且盘里有因子缓存时不再走这条判断（见 fetchKline）。
+static inline bool needQfq(const KBars &b) {
+    for (int i = 1; i < b.n; i++) {
+        if (b.close[i - 1] <= 0) continue;
+        float r = (b.close[i] / b.close[i - 1] - 1.0f) * 100.0f;
+        if (r > -8.5f) continue;
+        if (r > -10.5f && r < -9.5f) continue;      // 主板跌停
+        if (r > -20.5f && r < -19.5f) continue;     // 创业/科创跌停
+        return true;
+    }
+    return false;
+}
+
 // -------------------------------------------------------------- 抓取 ---
-// 个股：东财 fqt=1（前复权，与 stock_prospect.py 的腾讯 qfq 同口径）→ 新浪兜底
-// 指数：新浪先行（指数没有除权，不复权 == 前复权，还能少给东财一次请求）
-//
-// 为什么个股必须前复权：新浪那个接口只给不复权数据，除权日会出现"假跌"。
-// 乐鑫科技 2026 年 10 转 4，除权基准 170.00 → 121.07，不复权口径下
-// 年初至今算成 -3.2%，真实是 +35.9%，趋势分差了 11.7 分（79.8 vs 91.5）。
-//
-// 代价：东财 0.21s / 新浪 0.19s，58 只多花约 1 秒，可以接受。
 
-static inline bool isIndexSym(const char *sym) {
-    return (sym[0] == 's' && sym[1] == 'h' && sym[2] == '0' && sym[3] == '0' && sym[4] == '0')
-        || (sym[0] == 's' && sym[1] == 'z' && sym[2] == '3' && sym[3] == '9' && sym[4] == '9');
-}
-
-// 东财：fqt=1 前复权
-static inline bool emKline(Http &http, const char *sym, KBars &out) {
-    String s(sym);
-    String code = s.substring(2);
-    String secid = s.startsWith("sh") ? (String("1.") + code) : (String("0.") + code);
-    String url = "http://push2his.eastmoney.com/api/qt/stock/kline/get?secid=";
-    url += secid;
-    url += "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
-           "&klt=101&fqt=1&end=20500101&lmt=320";
-    HttpResp r = http.get(url, "https://quote.eastmoney.com/", 9000);
-    return r.ok() && parseEmKline(r.body, out) >= 30;
-}
-
-// 新浪：不复权，只在东财拿不到时用（总比没有强）
+// 新浪 K 线：明文，不复权，最快最稳
 static inline bool sinaKline(Http &http, const char *sym, KBars &out) {
     String url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                  "CN_MarketData.getKLineData?symbol=";
@@ -169,14 +248,60 @@ static inline bool sinaKline(Http &http, const char *sym, KBars &out) {
     return r.ok() && parseSinaKline(r.body, out) >= 30;
 }
 
-static inline bool fetchKline(Http &http, const char *sym, KBars &out) {
+// 新浪复权因子：换算成前复权
+static inline bool sinaQfq(Http &http, const char *sym, KBars &out) {
+    String url = "http://finance.sina.com.cn/realstock/company/";
+    url += sym;
+    url += "/qfq.js";
+    HttpResp r = http.get(url, "https://finance.sina.com.cn/", 6000);
+    if (!r.ok()) return false;
+    QfqFac t[QFQ_MAX];
+    int n = parseQfq(r.body, t, QFQ_MAX);
+    if (n <= 0) return false;
+    applyQfq(out, t, n);
+
+    gQfq.n   = (n < QFQ_KEEP) ? n : QFQ_KEEP;     // 表是降序，前几条就是最近的
+    gQfq.day = (uint32_t)(time(nullptr) / 86400);
+    memcpy(gQfq.f, t, sizeof(QfqFac) * gQfq.n);
+    return true;
+}
+
+// 东财：fqt=1 直接给前复权，现在只做兜底
+static inline bool emKline(Http &http, const char *sym, KBars &out) {
+    String s(sym);
+    String code = s.substring(2);
+    String secid = s.startsWith("sh") ? (String("1.") + code) : (String("0.") + code);
+    String url = "http://push2his.eastmoney.com/api/qt/stock/kline/get?secid=";
+    url += secid;
+    url += "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
+           "&klt=101&fqt=1&end=20500101&lmt=320";
+    HttpResp r = http.get(url, "https://quote.eastmoney.com/", 6000);
+    return r.ok() && parseEmKline(r.body, out) >= 30;
+}
+
+// 主力路径只有一次请求：没除权的股票（绝大多数）到此为止。
+//
+// known：上一次存在盘里的因子表。跌停会让 needQfq 误报（-10% 看着也像除权），
+// 若每次都去拉因子，58 只里能有三四十只中招，每次刷新白跑 6~8 秒。
+// 有了这个缓存，误报的股票只是第一次多花 0.2 秒，之后 30 天都不用再问。
+static inline bool fetchKline(Http &http, const char *sym, KBars &out,
+                              const QfqSet *known = nullptr) {
     out.n = 0;
-    if (isIndexSym(sym)) {
-        if (sinaKline(http, sym, out)) return true;
-        return emKline(http, sym, out);
+    gQfq.n = 0;
+    gQfq.day = 0;
+    if (sinaKline(http, sym, out)) {
+        // 盘里有这只的因子表：直接精确换算，零请求。
+        // 这一条同时兜住了 needQfq 偶尔的漏判（除权幅度刚好卡在跌停档上）。
+        if (known && known->n > 0 && !qfqStale(known->day)) {
+            applyQfq(out, known->f, known->n);
+            gQfq = *known;
+            return true;
+        }
+        if (!needQfq(out)) return true;          // 没除权，不复权 == 前复权
+        if (sinaQfq(http, sym, out)) return true; // 有除权：一次 675B 的换算
+        // 因子没拿到，退回东财要现成的前复权
     }
-    if (emKline(http, sym, out)) return true;
-    return sinaKline(http, sym, out);
+    return emKline(http, sym, out);
 }
 
 // -------------------------------------------------------------- 指标 ---
