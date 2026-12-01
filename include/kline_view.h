@@ -222,9 +222,12 @@ static void klineDraw(LGFX &lcd, const KBars &b,
     // ---- 页脚 ----
     lcd.drawFastHLine(0, 222, 320, lcd.color565(34, 34, 38));
     lcd.setTextColor(P.dim, TFT_BLACK);
-    snprintf(buf, sizeof(buf), asCandle ? "K1/K2换股 长按K1/K2切区间"
-                                        : "K1/K2换股 长按K1/K2切区间(线)");
-    lcd.drawString(buf, 6, 224, &fonts::efontCN_16);
+    {
+        // 折线档位顺带说明换股是"短按"，别让人以为长按没生效
+        const char *hint = asCandle ? "K1/K2换股 长按K1/K2切区间"
+                                    : "K1/K2换股 长按K1/K2切区间(线)";
+        lcd.drawString(hint, 6, 224, &fonts::efontCN_16);
+    }
     snprintf(buf, sizeof(buf), "%d/%d", idx + 1, total);
     lcd.drawRightString(buf, 312, 224, &fonts::efontCN_16);
 }
