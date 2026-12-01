@@ -170,11 +170,16 @@ static inline DimScores scoreAll(const Metrics &m, const KStats &st, float rel60
 }
 
 // 分位图：把一组 PE/PB 映射成 0-100 分位，样本 <5 时不分位（与 Python 一致）
-static inline void pctileOf(const float *vals, int n, float *out) {
+// 分位：在给定样本内按值升序给 0-100。
+// exclude 用来把"不参与选股"的标的（指数）挡在外面 —— 指数的 PE/PB
+// 是市场整体水平，混进来会把个股的位次整体推高，估值修正就会误判。
+static inline void pctileOf(const float *vals, int n, float *out,
+                            const bool *exclude = nullptr) {
     for (int i = 0; i < n; i++) out[i] = NAN;
     int idx[128];
     int cnt = 0;
     for (int i = 0; i < n && cnt < 128; i++) {
+        if (exclude && exclude[i]) continue;
         if (!isnan(vals[i]) && vals[i] > 0) idx[cnt++] = i;
     }
     if (cnt < 5) return;

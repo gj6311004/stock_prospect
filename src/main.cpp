@@ -119,6 +119,13 @@ static const char *marketOf(const char *sym) {
     return "SZ";
 }
 
+// 指数（sh000xxx 上证系列 / sz399xxx 深证系列）。
+// 注意 sz000977 这类是深市个股，不能只看 "000"，得连市场前缀一起判。
+static inline bool isIndexSym(const char *s) {
+    return (s[0] == 's' && s[1] == 'h' && s[2] == '0' && s[3] == '0' && s[4] == '0')
+        || (s[0] == 's' && s[1] == 'z' && s[2] == '3' && s[3] == '9' && s[4] == '9');
+}
+
 // ---------------------------------------------------------------- 绘制 ---
 
 static void text(int x, int y, const char *s, uint16_t fg, uint16_t bg) {
@@ -130,6 +137,22 @@ static void text(int x, int y, const char *s, uint16_t fg, uint16_t bg) {
 static void textR(int xRight, int y, const char *s, uint16_t fg, uint16_t bg) {
     lcd.setTextColor(fg, bg);
     lcd.drawString(s, xRight - lcd.textWidth(s, FONT), y, FONT);
+}
+
+// 标题栏正中的时钟。NTP 没同步就整块留空，别画个 1970 出来。
+// 左右都压着文字，所以只放 HH:MM（40px），居中后 x≈140，两边都宽裕。
+static void drawClock(uint16_t fg, uint16_t bg) {
+    time_t now = time(nullptr);
+    if (now < 1700000000) return;
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char tb[16];
+    snprintf(tb, sizeof(tb), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    int w = lcd.textWidth(tb, FONT);
+    int x = (320 - w) / 2;
+    lcd.fillRect(x - 3, 3, w + 6, HEAD_Y - 6, bg);   // 先擦旧值：分钟数位宽会变
+    lcd.setTextColor(fg, bg);
+    lcd.drawString(tb, x, 7, FONT);
 }
 
 static void drawTitle() {
@@ -147,6 +170,7 @@ static void drawTitle() {
                  http.forceHttps ? "TLS" : "HTTP", pageIdx + 1, pageNum);
     }
     textR(312, 7, buf, C_DIM, C_BAR);
+    drawClock(C_DIM, C_BAR);
 }
 
 static void drawHeadRow() {
@@ -257,6 +281,7 @@ static void drawDetail() {
     snprintf(buf, sizeof(buf), "详情 %d/%d", detailIdx + 1, WATCH_N);
     text(8, 7, buf, TFT_WHITE, C_BAR);
     textR(312, 7, "K0返回", C_DIM, C_BAR);
+    drawClock(C_DIM, C_BAR);
 
     // 名称 + 现价 + 涨跌
     text(8, 34, q.name[0] ? q.name : WATCH[i], TFT_WHITE, TFT_BLACK);
@@ -503,9 +528,14 @@ static void refreshAll(bool force = false) {
     }
     fetchSnapshot(peArr, pbArr);
 
-    // 分位在本组 58 只内计算，与 PC 版 peer_ctx 的口径一致
-    pctileOf(peArr, WATCH_N, pePct);
-    pctileOf(pbArr, WATCH_N, pbPct);
+    // 分位只在个股之间算，口径与 PC 版（gupiao.txt 里 54 只，不含指数）一致。
+    // 指数不能混进来：上证 16.7、深成指 34.1、创业板 43.5、科创50 102.3，
+    // 这四只插进去会把个股位次整体推高。航发动力 PE 133.9 在 54 只里是
+    // 79.6%（修正 0 分），混入指数后变 81.1%（修正 -6 分），估值直接差 6 分。
+    static bool skipIdx[WATCH_N];
+    for (int i = 0; i < WATCH_N; i++) skipIdx[i] = isIndexSym(WATCH[i]);
+    pctileOf(peArr, WATCH_N, pePct, skipIdx);
+    pctileOf(pbArr, WATCH_N, pbPct, skipIdx);
 
     // ---- 逐只：K线 + 财务 + 打分 ----
     okN = 0;
@@ -621,10 +651,11 @@ static void handleKeys() {
     static bool k1Fired = false;      // K1 长按已触发，松手时别再当短按
     static bool k2Fired = false;      // K2 长按已触发，松手时别再当短按
 
-    // 长按触发时间：K2 进 K 线要 2 秒（怕误触，K 线要拉数据）；
-    // K1/K2 在 K 线页切区间、K1 进详情都是"到点即生效"，0.8 秒。
+    // 长按触发时间：全部统一到 0.8 秒"到点即生效"（按住不放就进去，
+    // 不必松手）。早先 K2 进 K 线要 2 秒，是担心翻页时误触，
+    // 但实际用下来 2 秒太长，而且和 K1 的手感不一致。
     const uint32_t HOLD_NAV   = 800;
-    const uint32_t HOLD_KLINE = 2000;
+    const uint32_t HOLD_KLINE = 800;
 
     bool c0 = (digitalRead(0) == LOW);
     bool c1 = atk_io.key1Down();
@@ -871,5 +902,18 @@ void setup() {
 void loop() {
     web.loop();          // 先伺候网页请求，按键轮询晚 5ms 无所谓
     handleKeys();
+
+    // 标题栏的钟：分钟一变就重画一次（整条重绘，只 30px 高，不闪）
+    static int lastMin = -1;
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        int mm = tmv.tm_hour * 60 + tmv.tm_min;
+        if (mm != lastMin) {
+            lastMin = mm;
+            if (viewMode == 0 && !confirmMode) drawTitle();
+        }
+    }
     delay(5);
 }
