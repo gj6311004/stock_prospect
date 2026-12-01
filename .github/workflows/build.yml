@@ -83,3 +83,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 90
+
+      # 字形快照：便于离线检查 12px 点阵是否清晰，不影响固件
+      - name: 上传字库快照
+        uses: actions/upload-artifact@v4
+        with:
+          name: font-snapshot
+          path: include/gb2312_glyphs.h
+          retention-days: 5
