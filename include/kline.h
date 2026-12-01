@@ -5,7 +5,9 @@
 // 源序: 新浪(明文 HTTP, ~0.19s) → 东财(明文 HTTP, ~0.21s)
 // 腾讯 ifzq 走明文会 302 跳转，这里不用它。
 //
-// 只保留收盘价 + 年份，320 根约 1.6KB，不占 PSRAM。
+// 320 根 × (开/高/低/收 4×4B + 年/月 2B) ≈ 5.7KB。
+// 打分只用 close；开高低是给 K 线页画蜡烛的，同一份响应里本来就有，
+// 不额外发请求，留着不亏。
 // ============================================================
 #include <Arduino.h>
 #include <math.h>
@@ -14,8 +16,12 @@
 #define KLINE_MAX 320
 
 struct KBars {
+    float   open[KLINE_MAX];
+    float   high[KLINE_MAX];
+    float   low[KLINE_MAX];
     float   close[KLINE_MAX];
-    uint8_t year[KLINE_MAX];
+    uint8_t year[KLINE_MAX];      // 距 2000 年
+    uint8_t mon[KLINE_MAX];       // 1-12，给 K 线页标起止月份
     int     n = 0;
 };
 
@@ -29,8 +35,11 @@ static inline void kstatsReset(KStats &s) {
     s.ret60 = NAN; s.ytd = NAN; s.dd = NAN; s.n = 0;
 }
 
+// 一根 K 线是否是有效记录（收盘价与年份都得像样）
+static inline bool kbarOk(float c, int yr) { return c > 0 && yr > 1990; }
+
 // ---------------------------------------------------------- 解析：新浪 ---
-// [{"day":"2025-08-06","open":"69.35",...,"close":"68.92","volume":"..."},...]
+// [{"day":"2025-08-06","open":"69.35","high":"76.05","low":"69.21","close":"68.92",...}]
 static inline int parseSinaKline(const String &body, KBars &out) {
     out.n = 0;
     const char *p = body.c_str();
@@ -42,26 +51,37 @@ static inline int parseSinaKline(const String &body, KBars &out) {
         int de = body.indexOf('"', ds);
         if (de < 0) break;
 
-        int c = body.indexOf("\"close\":\"", de);
-        if (c < 0) break;
-        int cs = c + 9;
-        int ce = body.indexOf('"', cs);
-        if (ce < 0) break;
+        int o1 = body.indexOf("\"open\":\"", de);
+        int h1 = body.indexOf("\"high\":\"", de);
+        int l1 = body.indexOf("\"low\":\"", de);
+        int c1 = body.indexOf("\"close\":\"", de);
+        if (o1 < 0 || h1 < 0 || l1 < 0 || c1 < 0) break;
 
-        float v = strtof(p + cs, nullptr);      // 直接解析，不造临时 String
+        float ov = strtof(p + o1 + 8, nullptr);
+        float hv = strtof(p + h1 + 8, nullptr);
+        float lv = strtof(p + l1 + 7, nullptr);
+        float cv = strtof(p + c1 + 9, nullptr);
         int yr = atoi(p + ds);
-        if (v > 0 && yr > 1990) {
-            out.close[out.n] = v;
-            out.year[out.n] = (uint8_t)(yr - 2000);
+        int mo = atoi(p + ds + 5);
+
+        if (kbarOk(cv, yr)) {
+            int i = out.n;
+            out.open[i]  = ov > 0 ? ov : cv;      // 缺字段时退化成十字星
+            out.high[i]  = hv > 0 ? hv : cv;
+            out.low[i]   = lv > 0 ? lv : cv;
+            out.close[i] = cv;
+            out.year[i]  = (uint8_t)(yr - 2000);
+            out.mon[i]   = (uint8_t)(mo > 0 && mo <= 12 ? mo : 0);
             out.n++;
         }
-        pos = ce;
+        pos = c1 + 9;
     }
     return out.n;
 }
 
 // ---------------------------------------------------------- 解析：东财 ---
-// "klines":["2026-09-01,88.00,86.67",...]  fields2 = f51,f52,f53
+// fields2 = f51..f56 → "日期,开,收,高,低,量"
+// "klines":["2026-09-01,88.00,86.67,89.10,87.20,410164",...]
 static inline int parseEmKline(const String &body, KBars &out) {
     out.n = 0;
     int k = body.indexOf("\"klines\":[");
@@ -73,14 +93,28 @@ static inline int parseEmKline(const String &body, KBars &out) {
         if (q1 < 0) break;
         int q2 = body.indexOf('"', q1 + 1);
         if (q2 < 0) break;
-        int c1 = body.indexOf(',', q1 + 1);
-        int c2 = (c1 < 0) ? -1 : body.indexOf(',', c1 + 1);
-        if (c2 < 0) break;
-        float v = strtof(p + c2 + 1, nullptr);
+
+        int c1 = body.indexOf(',', q1 + 1);          // 日期后
+        int c2 = (c1 < 0) ? -1 : body.indexOf(',', c1 + 1);   // 开盘后
+        int c3 = (c2 < 0) ? -1 : body.indexOf(',', c2 + 1);   // 收盘后
+        int c4 = (c3 < 0) ? -1 : body.indexOf(',', c3 + 1);   // 最高后
+        if (c4 < 0 || c4 > q2) break;
+
+        float ov = strtof(p + c1 + 1, nullptr);
+        float cv = strtof(p + c2 + 1, nullptr);
+        float hv = strtof(p + c3 + 1, nullptr);
+        float lv = strtof(p + c4 + 1, nullptr);
         int yr = atoi(p + q1 + 1);
-        if (v > 0 && yr > 1990) {
-            out.close[out.n] = v;
-            out.year[out.n] = (uint8_t)(yr - 2000);
+        int mo = atoi(p + q1 + 6);
+
+        if (kbarOk(cv, yr)) {
+            int i = out.n;
+            out.open[i]  = ov > 0 ? ov : cv;
+            out.high[i]  = hv > 0 ? hv : cv;
+            out.low[i]   = lv > 0 ? lv : cv;
+            out.close[i] = cv;
+            out.year[i]  = (uint8_t)(yr - 2000);
+            out.mon[i]   = (uint8_t)(mo > 0 && mo <= 12 ? mo : 0);
             out.n++;
         }
         pos = q2 + 1;

@@ -27,7 +27,10 @@
 #include "kline.h"
 
 #define CACHE_MAGIC 0x534B4331u     // "SKC1"
-#define CACHE_VER   1
+#define CACHE_VER   1               // 财务事实记录
+// K 线单独一个版本号：加了 OHLC 之后旧文件字段对不上，
+// 只让 K 线失效重抓（58 次 ≈ 30 秒），财务缓存不受牵连。
+#define KLINE_VER   2
 
 static bool gFsOk = false;
 
@@ -151,30 +154,38 @@ static inline bool cacheWriteFin(const char *code, const FinFacts &in,
 }
 
 // -------------------------------------------------------- K 线缓存 ---
-// 320 根 × (4B 收盘 + 1B 年份) ≈ 1.6KB / 只
+// 320 根 × (4 个价格 × 4B + 年/月 2B) ≈ 5.7KB / 只
 
 struct KFile {
     CacheHead h;
     int32_t   n;
+    float     open[KLINE_MAX];
+    float     high[KLINE_MAX];
+    float     low[KLINE_MAX];
     float     close[KLINE_MAX];
     uint8_t   year[KLINE_MAX];
+    uint8_t   mon[KLINE_MAX];
 };
 
 static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey) {
     if (!gFsOk) return false;
-    static KFile kf;                    // 1.6KB，不放 loop 栈上
+    static KFile kf;                    // 5.7KB，不放 loop 栈上
     File f = LittleFS.open(klinePath(sym), "r");
     if (!f) return false;
 
     bool ok = f.read((uint8_t *)&kf, sizeof(kf)) == sizeof(kf) &&
-              kf.h.magic == CACHE_MAGIC && kf.h.ver == CACHE_VER &&
+              kf.h.magic == CACHE_MAGIC && kf.h.ver == KLINE_VER &&
               kf.n > 0 && kf.n <= KLINE_MAX;
     f.close();
     if (!ok) return false;
 
     out.n = kf.n;
+    memcpy(out.open,  kf.open,  sizeof(float) * kf.n);
+    memcpy(out.high,  kf.high,  sizeof(float) * kf.n);
+    memcpy(out.low,   kf.low,   sizeof(float) * kf.n);
     memcpy(out.close, kf.close, sizeof(float) * kf.n);
-    memcpy(out.year, kf.year, kf.n);
+    memcpy(out.year,  kf.year,  kf.n);
+    memcpy(out.mon,   kf.mon,   kf.n);
     dayKey = kf.h.dayKey;
     return true;
 }
@@ -189,7 +200,7 @@ static inline bool cacheWriteKline(const char *sym, const KBars &b,
         if (f) {
             CacheHead h;
             bool same = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) &&
-                        h.magic == CACHE_MAGIC && h.ver == CACHE_VER &&
+                        h.magic == CACHE_MAGIC && h.ver == KLINE_VER &&
                         h.dayKey == dayKey;
             f.close();
             if (same) return true;
@@ -198,12 +209,16 @@ static inline bool cacheWriteKline(const char *sym, const KBars &b,
 
     static KFile kf;
     kf.h.magic  = CACHE_MAGIC;
-    kf.h.ver    = CACHE_VER;
+    kf.h.ver    = KLINE_VER;
     kf.h.rsv    = 0;
     kf.h.dayKey = dayKey;
     kf.n        = b.n;
+    memcpy(kf.open,  b.open,  sizeof(float) * b.n);
+    memcpy(kf.high,  b.high,  sizeof(float) * b.n);
+    memcpy(kf.low,   b.low,   sizeof(float) * b.n);
     memcpy(kf.close, b.close, sizeof(float) * b.n);
-    memcpy(kf.year, b.year, b.n);
+    memcpy(kf.year,  b.year,  b.n);
+    memcpy(kf.mon,   b.mon,   b.n);
 
     File f = LittleFS.open(p, "w");
     if (!f) return false;
