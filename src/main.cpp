@@ -1,20 +1,21 @@
 // ============================================================
 // ATK ESP32S3 BOX · 股票前景分析器
 // ------------------------------------------------------------
-// M2：完整六维打分
+// M2.1：完整六维打分 + LittleFS 日缓存
 //   成长性 0.22 / 趋势动量 0.20 / 盈利能力 0.15
 //   估值   0.15 / 赛道景气 0.15 / 财务质量 0.13
 //
 // 数据链路（全部明文 HTTP）
 //   行情快照  腾讯 qt.gtimg.cn              1 次 / 全市场
-//   日 K 线   新浪 -> 东财                  1 次 / 只
-//   财务指标  东财 F10（只取 13 字段）      1 次 / 只
-//   一致预期  东财 RESPREDICT（行业/概念）  1 次 / 只
-//   估值快照  东财 VALUEANALYSIS（PEG）     1 次 / 只
+//   日 K 线   新浪 -> 东财                  1 次 / 只（交易时段内才重抓）
+//   财务指标  东财 F10（只取 13 字段）      1 次 / 只（按天缓存）
+//   一致预期  东财 RESPREDICT（行业/概念）  1 次 / 只（按天缓存）
+//   估值快照  东财 VALUEANALYSIS（PEG）     1 次 / 只（按天缓存）
 //
 // 中文：接口给 GBK，入口转 UTF-8，屏幕走 LovyanGFX 内置 efontCN_16
 //
-// 按键：K0 短按刷新 / K0 长按3秒重配网 / K1 下页 / K2 上页
+// 按键：K0 短按增量刷新 / K0 按住 1 秒强制重抓 / K0 长按3秒重配网
+//       K1 下页 / K2 上页
 // ============================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -31,6 +32,7 @@
 #include "scoring.h"
 #include "score6.h"
 #include "em_fin.h"
+#include "cache.h"
 
 LGFX lcd;
 XL9555 atk_io;
@@ -65,7 +67,16 @@ static float    benchRet = NAN;
 static uint32_t costMs = 0;
 static int      okN = 0;
 
+// ---- 缓存状态（本次刷新统计） ----
+static uint32_t gDayKey = 0;          // 0 = 时间不可用，缓存全失效
+static bool     gSession = false;     // 交易时段内 K 线必须重抓
+static bool     gForce = false;       // 忽略缓存
+static int      cacheFinN = 0;        // 财务命中当天缓存
+static int      cacheKlineN = 0;      // K 线命中当天缓存
+static int      staleN = 0;           // 用了过期缓存（前一天的）
+
 static StockFin sFin;                 // 复用，避免每只都在栈上开 900 字节
+static FinFacts tmpFacts;             // 抓取中转，不完整时不落盘
 
 // ------------------------------------------------------------ 小工具 ---
 
@@ -113,8 +124,15 @@ static void drawTitle() {
     text(8, 7, "股票前景", TFT_WHITE, C_BAR);
 
     char buf[48];
-    snprintf(buf, sizeof(buf), "%lus %s %d/%d", (unsigned long)(costMs / 1000),
-             http.forceHttps ? "HTTPS" : "HTTP", pageIdx + 1, pageNum);
+    // 有缓存命中就明示，让"快"这件事可解释
+    if (cacheFinN > 0) {
+        snprintf(buf, sizeof(buf), "%lus 缓%d %d/%d",
+                 (unsigned long)(costMs / 1000), cacheFinN, pageIdx + 1, pageNum);
+    } else {
+        snprintf(buf, sizeof(buf), "%lus %s %d/%d",
+                 (unsigned long)(costMs / 1000),
+                 http.forceHttps ? "TLS" : "HTTP", pageIdx + 1, pageNum);
+    }
     textR(312, 7, buf, C_DIM, C_BAR);
 }
 
@@ -182,10 +200,11 @@ static void clearBody() {
 
 static void drawFooter() {
     lcd.fillRect(0, FOOT_Y, 320, 20, TFT_BLACK);
-    text(6, FOOT_Y + 2, "K0刷新 K1下页 K2上页", C_DIM, TFT_BLACK);
+    text(6, FOOT_Y + 2, "K0刷新 K1/K2页", C_DIM, TFT_BLACK);
     char buf[16];
-    snprintf(buf, sizeof(buf), "%d/%d", okN, WATCH_N);
-    textR(312, FOOT_Y + 2, buf, C_DIM, TFT_BLACK);
+    // 尾部 * 表示有标的是用前一天的缓存算的
+    snprintf(buf, sizeof(buf), "%d/%d%s", okN, WATCH_N, staleN > 0 ? "*" : "");
+    textR(312, FOOT_Y + 2, buf, staleN > 0 ? C_WARN : C_DIM, TFT_BLACK);
 }
 
 static void drawProgress(int done, const char *label) {
@@ -236,6 +255,54 @@ static void fetchSnapshot(float *peArr, float *pbArr) {
     }
 }
 
+// ---- 取 K 线：当天缓存优先（交易时段内除外），网络失败退回旧缓存 ----
+enum SrcKind { SRC_FAIL = 0, SRC_CACHE, SRC_NET, SRC_STALE };
+
+static int getKline(const char *sym, KBars &b) {
+    static KBars nb;                  // 1.6KB，别放栈上
+
+    uint32_t key = 0;
+    bool has = cacheReadKline(sym, b, key);
+    bool fresh = has && gDayKey && key == gDayKey && !gSession;
+    if (fresh && !gForce) return SRC_CACHE;
+
+    if (fetchKline(http, sym, nb)) {
+        b = nb;
+        // 交易时段内当日那根还在变，必须覆盖
+        if (gDayKey) cacheWriteKline(sym, b, gDayKey, true);
+        return SRC_NET;
+    }
+    return has ? SRC_STALE : SRC_FAIL;
+}
+
+// ---- 取财务事实：当天缓存优先，只缓存三接口全成功的完整记录 ----
+static int getFacts(const char *code, const char *market, FinFacts &out) {
+    uint32_t key = 0;
+    bool has = cacheReadFin(code, out, key);
+    bool fresh = has && gDayKey && key == gDayKey;
+    if (fresh && !gForce) return SRC_CACHE;
+
+    fetchAllFin(http, String(code), market, tmpFacts);
+    bool complete = tmpFacts.okFin && tmpFacts.okPred && tmpFacts.okVal;
+
+    if (complete) {
+        out = tmpFacts;
+        if (gDayKey) cacheWriteFin(code, out, gDayKey);
+        return SRC_NET;
+    }
+
+    // 不完整不落盘：可能是瞬时故障，下次刷新会重试。
+    // 但本次能用的部分照用，别把整只股票打成 "--"。
+    if (tmpFacts.okFin || tmpFacts.okPred || tmpFacts.okVal) {
+        out = tmpFacts;
+        return SRC_NET;
+    }
+    if (has) return SRC_STALE;
+
+    out = FinFacts();     // 全失败：清空，避免沿用上一只的数据
+    return SRC_FAIL;
+}
+
 static void sortByScore() {
     for (int i = 0; i < WATCH_N; i++) order[i] = i;
     std::sort(order, order + WATCH_N, [](int a, int b) {
@@ -248,16 +315,24 @@ static void sortByScore() {
     });
 }
 
-static void refreshAll() {
+static void refreshAll(bool force = false) {
     uint32_t t0 = millis();
+    gForce = force;
+    gDayKey = todayKey();
+    gSession = inTradingSession();
+    cacheFinN = cacheKlineN = staleN = 0;
+
     clearBody();
-    drawProgress(0, "bench");
+    drawProgress(0, gDayKey ? "load" : "net");
 
     // ---- 基准指数 ----
     benchRet = NAN;
     {
-        KBars b;
-        if (fetchKline(http, "sh000300", b)) {
+        static KBars b;
+        int src = getKline("sh000300", b);
+        if (src == SRC_FAIL) {
+            Serial.println("[bench] fail");
+        } else {
             KStats st;
             computeStats(b, st);
             benchRet = st.ret60;
@@ -283,11 +358,15 @@ static void refreshAll() {
         res[i].dim = DimScores();
         res[i].ok = false;
 
-        KBars b;
-        if (!fetchKline(http, WATCH[i], b)) {
+        static KBars b;
+        int ksrc = getKline(WATCH[i], b);
+        if (ksrc == SRC_CACHE) cacheKlineN++;
+        if (ksrc == SRC_STALE) staleN++;
+        if (ksrc == SRC_FAIL) {
             drawProgress(i + 1, "kline");
             continue;
         }
+
         KStats st;
         computeStats(b, st);
         res[i].ret60 = st.ret60;
@@ -297,13 +376,16 @@ static void refreshAll() {
 
         float rel = (!isnan(st.ret60) && !isnan(benchRet)) ? st.ret60 - benchRet : NAN;
 
-        // 财务三接口（失败不影响动量维度，其余维度自然降权）
-        fetchAllFin(http, String(WATCH[i] + 2), marketOf(WATCH[i]),
-                    peArr[i], pbArr[i], sFin);
+        // 财务三接口（有缓存则 0 次请求）
+        int fsrc = getFacts(WATCH[i] + 2, marketOf(WATCH[i]), sFin.f);
+        if (fsrc == SRC_CACHE) cacheFinN++;
+        if (fsrc == SRC_STALE) staleN++;
+
+        factsToMetrics(sFin.f, peArr[i], pbArr[i], sFin.m);
         sFin.m.pePct = pePct[i];
         sFin.m.pbPct = pbPct[i];
 
-        res[i].dim = scoreAll(sFin.m, st, rel, sFin.industry, sFin.concepts);
+        res[i].dim = scoreAll(sFin.m, st, rel, sFin.f.industry, sFin.f.concepts);
 
         // ST/*ST 风险警示股：综合分压到中性以下
         if (strstr(res[i].name, "ST") && res[i].dim.total > 54.0f) {
@@ -313,8 +395,7 @@ static void refreshAll() {
         res[i].ok = !isnan(res[i].dim.total);
         if (res[i].ok) okN++;
 
-        drawProgress(i + 1, "score");
-        delay(20);
+        drawProgress(i + 1, fsrc == SRC_CACHE ? "cache" : "score");
     }
 
     sortByScore();
@@ -327,6 +408,9 @@ static void refreshAll() {
     drawHeadRow();
     drawTable();
     drawFooter();
+
+    Serial.printf("[refresh] %lums cache=%d kline=%d stale=%d ok=%d/%d\n",
+                  (unsigned long)costMs, cacheFinN, cacheKlineN, staleN, okN, WATCH_N);
 }
 
 // ---------------------------------------------------------------- 按键 ---
@@ -350,7 +434,9 @@ static void handleKeys() {
         ESP.restart();
     }
     if (!c0 && p0 && !longFired && millis() - downAt > 40) {
-        refreshAll();
+        // 短按走增量（有缓存就秒出），按住 1 秒以上强制重抓
+        bool force = (millis() - downAt) > 1000;
+        refreshAll(force);
     }
 
     if (!c1 && p1 && pageNum > 0) {
@@ -412,7 +498,13 @@ void setup() {
     }
     text(8, 68, WiFi.localIP().toString().c_str(), C_DIM, TFT_BLACK);
 
-    refreshAll();
+    // 缓存要挂载，时间要同步：拿不到时间就不信任缓存，宁可慢
+    cacheBegin();
+    bool tOk = syncClock();
+    text(8, 92, tOk ? "缓存已就绪" : "时间未同步，本次全量", tOk ? C_DIM : C_WARN,
+         TFT_BLACK);
+
+    refreshAll(false);
 }
 
 void loop() {

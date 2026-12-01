@@ -8,8 +8,12 @@
 //
 // 实测（2026-12）：
 //   财务 603019  columns=ALL 84178B / 0.41s，13 字段 7507B / 0.27s
-//   一致预期 1405B，估值 719B
+//   一致预期 500-660B，估值 719B
 //   多股 in (...) 语法最多 2 只，3 只就返回"服务器繁忙"，所以不做批量
+//
+// 分成两层，是为了配合按天缓存：
+//   FinFacts     —— 接口原样返回的事实（财报/行业/概念/PEG_CAR），按天缓存
+//   factsToMetrics —— 事实 + 实时 PE/PB -> 打分输入，每次刷新都重算
 // ============================================================
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -32,13 +36,25 @@
 // 估值：PEG 只能从这里拿，PE/PB 用来补快照缺值
 #define EM_VAL_COLS "SECURITY_CODE,PEG_CAR,PE_TTM,PB_MRQ,BOARD_NAME,TRADE_DATE"
 
+// 接口原始事实。纯 POD，可直接写盘（cache.h 依赖这一点）
+struct FinFacts {
+    float revYoy    = NAN, npYoy = NAN, fcstGrowth = NAN;
+    float revCagr3  = NAN, npCagr3 = NAN;
+    float roe       = NAN, grossMargin = NAN, netMargin = NAN;
+    float debtRatio = NAN, cashRatio = NAN, currentRatio = NAN;
+    float pegCar    = NAN;      // 东财 PEG_CAR 原值
+    float peVal     = NAN;      // 估值接口的 PE/PB，仅当快照缺值时兜底
+    float pbVal     = NAN;
+    float target    = NAN;      // 机构一致目标价
+    int32_t orgNum  = 0;
+    uint8_t okFin = 0, okPred = 0, okVal = 0;
+    char industry[48]  = {0};   // UTF-8
+    char concepts[768] = {0};   // UTF-8，赛道词典匹配用
+};
+
 struct StockFin {
-    Metrics m;                      // 五维输入（动量不在这里）
-    char    industry[48]  = {0};    // UTF-8
-    char    concepts[768] = {0};    // UTF-8，用于赛道词典匹配
-    float   target = NAN;           // 机构目标价
-    int     orgNum = 0;
-    bool    okFin = false, okPred = false, okVal = false;
+    FinFacts f;                 // 可缓存的事实
+    Metrics  m;                 // 由 f + 实时行情推导，不缓存
 };
 
 // ------------------------------------------------------------ 工具 ---
@@ -94,7 +110,7 @@ static inline float cagrOf(const uint16_t *yrs, const float *vals, int n, int ye
 
 // ------------------------------------------------------ 财务主表 ---
 // 20 期报告 = 5 个年报，够算 3 年 CAGR
-static bool fetchF10(Http &http, const String &secu, StockFin &sf) {
+static bool fetchF10(Http &http, const String &secu, FinFacts &f) {
     String filter = "(SECUCODE%3D%22";
     filter += secu;
     filter += "%22)";
@@ -121,17 +137,17 @@ static bool fetchF10(Http &http, const String &secu, StockFin &sf) {
 
         if (first) {                       // 最新一期：同比/利润率/负债率等
             first = false;
-            sf.m.revYoy      = jnum(row["TOTALOPERATEREVETZ"]);
-            sf.m.npYoy       = jnum(row["PARENTNETPROFITTZ"]);
-            sf.m.grossMargin = jnum(row["XSMLL"]);
-            sf.m.netMargin   = jnum(row["XSJLL"]);
-            sf.m.debtRatio   = jnum(row["ZCFZL"]);
-            sf.m.currentRatio= jnum(row["LD"]);
+            f.revYoy      = jnum(row["TOTALOPERATEREVETZ"]);
+            f.npYoy       = jnum(row["PARENTNETPROFITTZ"]);
+            f.grossMargin = jnum(row["XSMLL"]);
+            f.netMargin   = jnum(row["XSJLL"]);
+            f.debtRatio   = jnum(row["ZCFZL"]);
+            f.currentRatio= jnum(row["LD"]);
 
             float eps = jnum(row["EPSJB"]);
             float ocf = jnum(row["MGJYXJJE"]);
             // 现金流质量：每股经营现金流 / 每股收益，只有 EPS>0 才有意义
-            if (!isnan(eps) && eps > 0 && !isnan(ocf)) sf.m.cashRatio = ocf / eps;
+            if (!isnan(eps) && eps > 0 && !isnan(ocf)) f.cashRatio = ocf / eps;
 
             float roe0 = jnum(row["ROEJQ"]);
             if (!isnan(roe0)) {
@@ -142,7 +158,7 @@ static bool fetchF10(Http &http, const String &secu, StockFin &sf) {
                     if (mo == 3) mm = 3; else if (mo == 6) mm = 6;
                     else if (mo == 9) mm = 9;
                 }
-                sf.m.roe = (mm < 12) ? roe0 * 12.0f / (float)mm : roe0;
+                f.roe = (mm < 12) ? roe0 * 12.0f / (float)mm : roe0;
             }
         }
 
@@ -155,7 +171,7 @@ static bool fetchF10(Http &http, const String &secu, StockFin &sf) {
             na++;
         }
     }
-    sf.okFin = true;
+    f.okFin = 1;
 
     // 反转为升序（接口按时间倒序返回）
     for (int i = 0; i < na / 2; i++) {
@@ -176,18 +192,18 @@ static bool fetchF10(Http &http, const String &secu, StockFin &sf) {
         if (!isnan(rev[i])) { yrV[nRev] = yr[i]; revV[nRev] = rev[i]; nRev++; }
         if (!isnan(npf[i])) { yrN[nNp] = yr[i]; npV[nNp] = npf[i]; nNp++; }
     }
-    sf.m.revCagr3 = cagrOf(yrV, revV, nRev, 3);
-    sf.m.npCagr3  = cagrOf(yrN, npV, nNp, 3);      // 供 PEG 兜底用
+    f.revCagr3 = cagrOf(yrV, revV, nRev, 3);
+    f.npCagr3  = cagrOf(yrN, npV, nNp, 3);      // 供 PEG 兜底用
 
     // ROE 优先取最近年报，没有就用已年化的报告期值（上面已算）
     for (int i = na - 1; i >= 0; i--) {
-        if (!isnan(roeA[i])) { sf.m.roe = roeA[i]; break; }
+        if (!isnan(roeA[i])) { f.roe = roeA[i]; break; }
     }
     return true;
 }
 
 // -------------------------------------------------- 一致预期 + 标签 ---
-static bool fetchPred(Http &http, const String &code, StockFin &sf) {
+static bool fetchPred(Http &http, const String &code, FinFacts &f) {
     String filter = "(SECURITY_CODE%3D%22";
     filter += code;
     filter += "%22)";
@@ -204,28 +220,28 @@ static bool fetchPred(Http &http, const String &code, StockFin &sf) {
 
     const char *ind = o["INDUSTRY_BOARD"] | "";
     const char *con = o["CONCEPTINDEX_BOARD"] | "";
-    strncpy(sf.industry, ind, sizeof(sf.industry) - 1);
-    strncpy(sf.concepts, con, sizeof(sf.concepts) - 1);
+    strncpy(f.industry, ind, sizeof(f.industry) - 1);
+    strncpy(f.concepts, con, sizeof(f.concepts) - 1);
 
-    sf.target = jnum(o["DEC_AIMPRICEMAX"]);
+    f.target = jnum(o["DEC_AIMPRICEMAX"]);
     float org = jnum(o["RATING_ORG_NUM"]);
-    sf.orgNum = isnan(org) ? 0 : (int)org;
+    f.orgNum = isnan(org) ? 0 : (int)org;
 
     // 一致预期增速：用 EPS2/EPS1 - 1（与 Python 的 series[1]/eps1 一致）
     float e1 = jnum(o["EPS1"]);
     float e2 = jnum(o["EPS2"]);
     if (!isnan(e1) && e1 > 0 && !isnan(e2) && e2 > 0) {
-        sf.m.fcstGrowth = (e2 / e1 - 1.0f) * 100.0f;
+        f.fcstGrowth = (e2 / e1 - 1.0f) * 100.0f;
     }
 
-    sf.okPred = true;
+    f.okPred = 1;
     return true;
 }
 
 // ------------------------------------------------------------ 估值 ---
 // PEG 只能从这个接口拿：东财的 PEG_CAR 与「PE / 净利3年CAGR」并不相等
 // （603019 实测 2.74 vs 3.24），推算出来会有偏差，所以单独取一次
-static bool fetchValue(Http &http, const String &code, StockFin &sf, float &pegCar) {
+static bool fetchValue(Http &http, const String &code, FinFacts &f) {
     String filter = "(SECURITY_CODE%3D%22";
     filter += code;
     filter += "%22)";
@@ -241,42 +257,58 @@ static bool fetchValue(Http &http, const String &code, StockFin &sf, float &pegC
     if (data.isNull() || data.size() == 0) return false;
     JsonObject o = data[0];
 
-    pegCar = jnum(o["PEG_CAR"]);
-    if (isnan(sf.m.peTtm)) sf.m.peTtm = jnum(o["PE_TTM"]);
-    if (isnan(sf.m.pb))    sf.m.pb    = jnum(o["PB_MRQ"]);
-    if (!sf.industry[0]) {
+    f.pegCar = jnum(o["PEG_CAR"]);
+    f.peVal  = jnum(o["PE_TTM"]);
+    f.pbVal  = jnum(o["PB_MRQ"]);
+    if (!f.industry[0]) {
         const char *b = o["BOARD_NAME"] | "";
-        strncpy(sf.industry, b, sizeof(sf.industry) - 1);
+        strncpy(f.industry, b, sizeof(f.industry) - 1);
     }
-    sf.okVal = true;
+    f.okVal = 1;
     return true;
 }
 
 // ------------------------------------------------------------ 汇总 ---
-// pe/pb 来自腾讯快照，先填进 Metrics，估值接口只在缺值时补
-static void fetchAllFin(Http &http, const String &code, const char *market,
-                        float peTtm, float pb, StockFin &sf) {
-    sf = StockFin();
-    sf.m.peTtm = peTtm;
-    sf.m.pb    = pb;
+static void fetchAllFin(Http &http, const String &code, const char *market, FinFacts &f) {
+    f = FinFacts();
 
     String secu = code + ".";
     secu += market;
 
-    fetchF10(http, secu, sf);
-    fetchPred(http, code, sf);
+    fetchF10(http, secu, f);
+    fetchPred(http, code, f);
+    fetchValue(http, code, f);
+}
 
-    float pegCar = NAN;
-    fetchValue(http, code, sf, pegCar);
+// 事实 + 实时 PE/PB -> 打分输入。每次刷新都走一遍，保证估值维度跟着行情走。
+static inline void factsToMetrics(const FinFacts &f, float peSnap, float pbSnap,
+                                  Metrics &m) {
+    m = Metrics();
+
+    m.revYoy      = f.revYoy;
+    m.npYoy       = f.npYoy;
+    m.fcstGrowth  = f.fcstGrowth;
+    m.revCagr3    = f.revCagr3;
+    m.npCagr3     = f.npCagr3;
+    m.roe         = f.roe;
+    m.grossMargin = f.grossMargin;
+    m.netMargin   = f.netMargin;
+    m.debtRatio   = f.debtRatio;
+    m.cashRatio   = f.cashRatio;
+    m.currentRatio= f.currentRatio;
+
+    // 快照优先，缺失时才用估值接口的存档值
+    m.peTtm = !isnan(peSnap) ? peSnap : f.peVal;
+    m.pb    = !isnan(pbSnap) ? pbSnap : f.pbVal;
 
     // PEG：东财值优先，否则用一致预期增速，再退到净利 3 年 CAGR
-    if (!isnan(pegCar) && pegCar > 0) {
-        sf.m.peg = pegCar;
-    } else if (!isnan(sf.m.peTtm) && sf.m.peTtm > 0) {
-        if (!isnan(sf.m.fcstGrowth) && sf.m.fcstGrowth > 1) {
-            sf.m.peg = sf.m.peTtm / sf.m.fcstGrowth;
-        } else if (!isnan(sf.m.npCagr3) && sf.m.npCagr3 > 1) {
-            sf.m.peg = sf.m.peTtm / sf.m.npCagr3;
+    if (!isnan(f.pegCar) && f.pegCar > 0) {
+        m.peg = f.pegCar;
+    } else if (!isnan(m.peTtm) && m.peTtm > 0) {
+        if (!isnan(f.fcstGrowth) && f.fcstGrowth > 1) {
+            m.peg = m.peTtm / f.fcstGrowth;
+        } else if (!isnan(f.npCagr3) && f.npCagr3 > 1) {
+            m.peg = m.peTtm / f.npCagr3;
         }
     }
 }
