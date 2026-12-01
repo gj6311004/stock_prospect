@@ -28,10 +28,12 @@
 
 #define CACHE_MAGIC 0x534B4331u     // "SKC1"
 #define CACHE_VER   1               // 财务事实记录
-// K 线单独一个版本号：字段一变（OHLC、加日期）旧文件就对不上，
+// K 线单独一个版本号：字段或口径一变，旧文件就不能用，
 // 只让 K 线失效重抓（58 次 ≈ 30 秒），财务缓存不受牵连。
 // v3：加了 day，为了"365 天"档按自然日截窗口。
-#define KLINE_VER   3
+// v4：K 线改成前复权（东财 fqt=1）。旧缓存是不复权，除权股会算出假跌幅，
+//     必须整体作废重抓，否则要等到明天才会自己换过来。
+#define KLINE_VER   4
 
 static bool gFsOk = false;
 

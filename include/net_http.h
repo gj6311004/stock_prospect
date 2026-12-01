@@ -40,8 +40,11 @@ public:
 
         if (https) return doGet(host, port, path, referer, timeoutMs, true);
         r = doGet(host, port, path, referer, timeoutMs, false);
-        // 明文通道失败或被劫持 -> 升级 HTTPS 重试一次
-        if (!r.ok()) {
+        // 只有"看起来被劫持"才升级 HTTPS 重试一次。
+        // 以前是任何失败都升级：对方限流回个空包（东财偶尔这样）就会把
+        // forceHttps 永久置 true，之后 200 多个请求全走 TLS，每次多 1~2 秒。
+        // 连不上/超时/空报文只是限流，换源比换协议划算。
+        if (!r.ok() && looksHijacked(r)) {
             forceHttps = true;
             HttpResp r2 = doGet(host, 443, path, referer, timeoutMs, true);
             if (r2.ok()) return r2;
@@ -53,6 +56,13 @@ public:
     void setKeepAlive(bool v) { _keepAlive = v; }
 
 private:
+    // 判据：3xx 跳转，或者返回了一坨 HTML（运营商插页广告那种）
+    static bool looksHijacked(const HttpResp &r) {
+        if (r.status >= 300 && r.status < 400) return true;
+        String b = r.body.substring(0, 256);
+        b.toLowerCase();
+        return b.indexOf("<html") >= 0 || b.indexOf("<!doctype") >= 0;
+    }
     const char *_ua =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";

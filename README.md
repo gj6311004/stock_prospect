@@ -188,7 +188,7 @@ MA 行    MA5 77.6   MA20 79.1   MA60 79.3
 | 数据 | 源 | 协议 |
 |---|---|---|
 | 行情快照（含 PE/PB） | 腾讯 `qt.gtimg.cn` | 明文 HTTP |
-| 日 K 线（320 根，含开高低） | 新浪 `money.finance.sina.com.cn` → 东财 `push2his` | 明文 HTTP |
+| 日 K 线（320 根，含开高低） | 东财 `push2his` fqt=1（前复权）→ 新浪（兜底） | 明文 HTTP |
 | 财务指标（20 期） | 东财 `RPT_F10_FINANCE_MAINFINADATA` | 明文 HTTP |
 | 一致预期 + 行业概念 | 东财 `RPT_WEB_RESPREDICT` | 明文 HTTP |
 | 估值（PEG/PE/PB） | 东财 `RPT_VALUEANALYSIS_DET` | 明文 HTTP |
@@ -216,8 +216,12 @@ MA 行    MA5 77.6   MA20 79.1   MA60 79.3
 - **HTTP 优先，HTTPS 兜底**：三条数据源都支持明文 HTTP，单次 120–165ms；
   ESP32 上每次 TLS 握手要 1–2 秒 + 约 40KB 堆，200+ 请求扛不住。
   若返回体缺少 `v_` / `hq_str_` 特征串（被劫持），自动升级 HTTPS 重试。
-- **K 线不走腾讯**：`web.ifzq.gtimg.cn` 明文请求会 302 跳转，所以主源换成新浪，
-  东财做备用，两个都是明文。
+- **K 线必须前复权**：新浪那个接口只返回不复权数据，除权日会出现"假跌"——
+  乐鑫科技 2026 年 10 转 4，除权基准 170.00 → 121.07，不复权口径下年初至今算成
+  -3.2%（真实 +35.9%），趋势分因此差 11.7 分。所以个股的 K 线主源是**东财 `fqt=1`**
+  （前复权，与 PC 版用的腾讯 `qfq` 同口径），新浪只做兜底。指数没有除权问题，仍走新浪。
+- **K 线不走腾讯**：`web.ifzq.gtimg.cn` 明文请求会 302 跳转，TLS 握手太贵，
+  所以只用它的 `qfq` 口径做参照，不在设备上请求。
 - **中文用库自带的 `efontCN_16`，不自己造字库**：LovyanGFX 内置的 `fonts::efontCN_16`
   源自 [/efont/](http://kanji.zinbun.kyoto-u.ac.jp/~yasuoka/ftp/fonts/) 电子字体开放实验室
   （2000–2003，BSD 类许可），7545 个字形，GB2312 的 6763 汉字全覆盖，u8g2 压缩格式

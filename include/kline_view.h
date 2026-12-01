@@ -213,9 +213,15 @@ static void klineDraw(LGFX &lcd, const KBars &b,
     }
 
     // ---- 区间统计 ----
-    snprintf(buf, sizeof(buf), "60日%+.0f%% 回撤%.0f%% 年%+.0f%%",
-             isnan(ret60) ? 0.0f : ret60, isnan(dd) ? 0.0f : dd,
-             isnan(ytd) ? 0.0f : ytd);
+    // 新股没有上一年基准时 ytd 是 NaN，要显示 "--"，
+    // 打成 "年+0%" 会让人以为年初至今没涨没跌。
+    {
+        char s60[12] = "--", sdd[12] = "--", sy[12] = "--";
+        if (!isnan(ret60)) snprintf(s60, sizeof(s60), "%+.0f%%", ret60);
+        if (!isnan(dd))    snprintf(sdd, sizeof(sdd), "%.0f%%", dd);
+        if (!isnan(ytd))   snprintf(sy,  sizeof(sy),  "%+.0f%%", ytd);
+        snprintf(buf, sizeof(buf), "60日%s 回撤%s 年%s", s60, sdd, sy);
+    }
     lcd.setTextColor(P.dim, TFT_BLACK);
     lcd.drawString(buf, 8, 208, &fonts::efontCN_16);
 

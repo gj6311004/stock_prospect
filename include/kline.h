@@ -2,8 +2,9 @@
 // ============================================================
 // 日 K 线抓取与指标计算
 //
-// 源序: 新浪(明文 HTTP, ~0.19s) → 东财(明文 HTTP, ~0.21s)
-// 腾讯 ifzq 走明文会 302 跳转，这里不用它。
+// 源序: 个股 东财 fqt=1 前复权(~0.21s) → 新浪 不复权(兜底, ~0.19s)
+//       指数 新浪先行（无除权，两者等价）
+// 腾讯 ifzq 走明文会 302 跳转，这里不用它；它的 qfq 口径与东财 fqt=1 一致。
 //
 // 320 根 × (开/高/低/收 4×4B + 年/月/日 3B) ≈ 6.0KB。
 // 打分只用 close；开高低是给 K 线页画蜡烛的，同一份响应里本来就有，
@@ -131,32 +132,51 @@ static inline int parseEmKline(const String &body, KBars &out) {
 }
 
 // -------------------------------------------------------------- 抓取 ---
+// 个股：东财 fqt=1（前复权，与 stock_prospect.py 的腾讯 qfq 同口径）→ 新浪兜底
+// 指数：新浪先行（指数没有除权，不复权 == 前复权，还能少给东财一次请求）
+//
+// 为什么个股必须前复权：新浪那个接口只给不复权数据，除权日会出现"假跌"。
+// 乐鑫科技 2026 年 10 转 4，除权基准 170.00 → 121.07，不复权口径下
+// 年初至今算成 -3.2%，真实是 +35.9%，趋势分差了 11.7 分（79.8 vs 91.5）。
+//
+// 代价：东财 0.21s / 新浪 0.19s，58 只多花约 1 秒，可以接受。
+
+static inline bool isIndexSym(const char *sym) {
+    return (sym[0] == 's' && sym[1] == 'h' && sym[2] == '0' && sym[3] == '0' && sym[4] == '0')
+        || (sym[0] == 's' && sym[1] == 'z' && sym[2] == '3' && sym[3] == '9' && sym[4] == '9');
+}
+
+// 东财：fqt=1 前复权
+static inline bool emKline(Http &http, const char *sym, KBars &out) {
+    String s(sym);
+    String code = s.substring(2);
+    String secid = s.startsWith("sh") ? (String("1.") + code) : (String("0.") + code);
+    String url = "http://push2his.eastmoney.com/api/qt/stock/kline/get?secid=";
+    url += secid;
+    url += "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
+           "&klt=101&fqt=1&end=20500101&lmt=320";
+    HttpResp r = http.get(url, "https://quote.eastmoney.com/", 9000);
+    return r.ok() && parseEmKline(r.body, out) >= 30;
+}
+
+// 新浪：不复权，只在东财拿不到时用（总比没有强）
+static inline bool sinaKline(Http &http, const char *sym, KBars &out) {
+    String url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                 "CN_MarketData.getKLineData?symbol=";
+    url += sym;
+    url += "&scale=240&ma=no&datalen=320";
+    HttpResp r = http.get(url, "https://finance.sina.com.cn/", 9000);
+    return r.ok() && parseSinaKline(r.body, out) >= 30;
+}
+
 static inline bool fetchKline(Http &http, const char *sym, KBars &out) {
     out.n = 0;
-    String s(sym);
-
-    // 1) 新浪
-    {
-        String url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                     "CN_MarketData.getKLineData?symbol=";
-        url += sym;
-        url += "&scale=240&ma=no&datalen=320";
-        HttpResp r = http.get(url, "https://finance.sina.com.cn/", 9000);
-        if (r.ok() && parseSinaKline(r.body, out) >= 30) return true;
+    if (isIndexSym(sym)) {
+        if (sinaKline(http, sym, out)) return true;
+        return emKline(http, sym, out);
     }
-
-    // 2) 东财
-    {
-        String code = s.substring(2);
-        String secid = s.startsWith("sh") ? (String("1.") + code) : (String("0.") + code);
-        String url = "http://push2his.eastmoney.com/api/qt/stock/kline/get?secid=";
-        url += secid;
-        url += "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
-               "&klt=101&fqt=1&end=20500101&lmt=320";
-        HttpResp r = http.get(url, "https://quote.eastmoney.com/", 9000);
-        if (r.ok() && parseEmKline(r.body, out) >= 30) return true;
-    }
-    return false;
+    if (emKline(http, sym, out)) return true;
+    return sinaKline(http, sym, out);
 }
 
 // -------------------------------------------------------------- 指标 ---
