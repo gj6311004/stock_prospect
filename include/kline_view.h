@@ -142,7 +142,9 @@ static void klineDraw(LGFX &lcd, const KBars &b,
             float o = b.open[j], h = b.high[j], l = b.low[j], c = b.close[j];
             uint16_t col = (c >= o) ? P.up : P.down;
             int x = xOf(i);
-            int yh = yOf(h), yl = yOf(l);
+            // 影线始终包住实体：即使数据源把高/低写反或缺失，也只是少一截，不会退化成 1px 点
+            int yh = yOf(fmaxf(h, fmaxf(o, c)));
+            int yl = yOf(fminf(l, fminf(o, c)));
             lcd.drawFastVLine(x, yh, (yl > yh ? yl - yh : 1), col);
 
             int yt = yOf(fmaxf(o, c)), yb = yOf(fminf(o, c));
