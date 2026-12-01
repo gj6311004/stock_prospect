@@ -50,11 +50,13 @@ jobs:
       - name: 安装 esptool
         run: pip install esptool
 
-      # 合成 0x0 起始的整片固件, 烧录时只需一个文件 + 一个地址
+      # 合成 0x0 起始的合并固件, 烧录时只需一个文件 + 一个地址
+      # 注意：merge-bin 只覆盖到最后一个输入的末尾（约 1.7MB），
+      # 不会真的写满 16MB；中间空洞（含 NVS）填 0xFF，所以刷它等于清掉 WiFi 配置。
       - name: 合并为单文件固件
         run: |
           python -m esptool --chip esp32s3 merge-bin \
-            -o atkb-box-stock-16MB.bin \
+            -o atkb-box-stock-merged.bin \
             --flash-mode dio --flash-size 16MB --flash-freq 80m \
             0x0 .pio/build/atkb-box/bootloader.bin \
             0x8000 .pio/build/atkb-box/partitions.bin \
@@ -64,7 +66,7 @@ jobs:
       - name: 整理固件产物
         run: |
           mkdir -p dist
-          cp atkb-box-stock-16MB.bin dist/
+          cp atkb-box-stock-merged.bin dist/
           cp .pio/build/atkb-box/firmware.bin dist/app-atkb-box.bin
           cp .pio/build/atkb-box/partitions.bin dist/partitions.bin
           cp .pio/build/atkb-box/bootloader.bin dist/bootloader.bin

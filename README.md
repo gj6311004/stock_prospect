@@ -57,7 +57,13 @@
 
 1. push 到 GitHub，进入 **Actions** 标签页等 `Build Stock Analyzer Firmware` 跑完（首次约 6–10 分钟）。
 2. 打开该次运行，在页面底部 **Artifacts** 下载 `atkb-box-stock-firmware`。
-3. 解压得到 `atkb-box-stock-16MB.bin`（整片）和 `dist/` 里的分文件固件。
+3. 解压得到两组文件：
+
+| 文件 | 大小 | 用途 |
+|---|--:|---|
+| `app-atkb-box.bin` | 1.6MB | **日常升级**，从 `0x20000` 刷，保留 WiFi 配置与缓存 |
+| `atkb-box-stock-merged.bin` | 1.7MB | 一键全刷（bootloader + 分区表 + app），会清掉 WiFi 配置 |
+| `bootloader.bin` / `partitions.bin` | 19K / 3K | 分文件烧录时用 |
 
 ---
 
@@ -71,17 +77,20 @@
 > python -m esptool --chip esp32s3 -p COMx read-flash 0 0x1000000 atk-box-factory.bin
 > ```
 
-**整片刷（首次）**
+**只刷 app（日常升级，保留 WiFi 配置与缓存）**
 ```bash
-python -m esptool --chip esp32s3 -p COMx erase-flash
-python -m esptool --chip esp32s3 -p COMx write-flash 0x0 atkb-box-stock-16MB.bin
+python -m esptool --chip esp32s3 -p COMx write-flash 0x20000 app-atkb-box.bin
 ```
 
-**只刷 app（保留 WiFi 配置）**
+**合并固件（换分区表、或想从零开始）**
 ```bash
-python -m esptool --chip esp32s3 -p COMx write-flash \
-  0x0 bootloader.bin 0x8000 partitions.bin 0x20000 app-atkb-box.bin
+python -m esptool --chip esp32s3 -p COMx erase-flash
+python -m esptool --chip esp32s3 -p COMx write-flash 0x0 atkb-box-stock-merged.bin
 ```
+
+> 合并固件虽然叫 merged，但 esptool 只写到最后一个输入的末尾（约 1.7MB），
+> 不会真写满 16MB。其中 NVS 那段是 0xFF 填充，所以刷它会**清掉 WiFi 配置**；
+> 分区表没变，所以它也**不会动 littlefs 里已有的缓存**。
 
 > app 起始从 `0x10000` 改成了 **`0x20000`**：自定义分区表里多了 `phy_init`
 > （射频校准，占 `0x10000–0x10FFF`），而 ESP-IDF 要求 app 偏移按 64KB 对齐，
