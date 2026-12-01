@@ -6,6 +6,7 @@
 //   - 日 K 线  ：新浪 → 东财（明文 HTTP）
 //   - 基准     ：沪深300 近 60 日涨幅，用于相对强弱修正
 //   - 打分     ：均线结构 30% + 近60日 25% + 年初至今 25% + 回撤 20%
+//   - 中文     ：接口给 GBK，入口转 UTF-8，屏上走 LovyanGFX 自带 efontCN_16
 //
 // 按键：K0 短按刷新 / K0 长按3秒重配网 / K1 下页 / K2 上页
 // ============================================================
@@ -19,7 +20,7 @@
 #include "wifi_portal.h"
 #include "net_http.h"
 #include "watchlist.h"
-#include "gfont.h"
+#include "gbk_text.h"
 #include "kline.h"
 #include "scoring.h"
 
@@ -31,12 +32,13 @@ Http http;
 // ---------------- 配色（涨红跌绿，A 股习惯） ----------------
 static uint16_t C_BAR, C_DIM, C_UP, C_DOWN, C_FLAT, C_WARN;
 
+#define FONT      (&fonts::efontCN_16)
 #define ROWS      7           // 每页行数
 #define ROW_H     24
-#define TAB_Y     54
+#define TAB_Y     52
 
 struct Result {
-    char  name[24] = {0};
+    char  name[40] = {0};     // UTF-8，最多 4 个汉字（12 字节）+ 结尾
     float px = NAN, pct = NAN, score = NAN;
     float ret60 = NAN, ytd = NAN, dd = NAN;
     bool  ok = false;
@@ -72,92 +74,68 @@ static String nthField(const String &s, int n) {
     return String();
 }
 
-static void copyGBK(char *dst, const String &s, int cap) {
-    int n = (int)s.length();
-    if (n > cap - 1) {
-        n = cap - 1;
-        while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;   // 不留半个汉字
-    }
-    memcpy(dst, s.c_str(), n);
-    dst[n] = 0;
-}
-
 // ---------------------------------------------------------------- 绘制 ---
 
-static void drawTitle() {
-    lcd.fillRect(0, 0, 320, 28, C_BAR);
-    drawCN(lcd, 8, 8, "股票前景", TFT_WHITE, C_BAR);
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, C_BAR);
-    lcd.setCursor(210, 10);
-    if (okN > 0) lcd.printf("%d/%d ok", okN, WATCH_N);
+// 左上角对齐
+static void text(int x, int y, const char *s, uint16_t fg, uint16_t bg) {
+    lcd.setTextColor(fg, bg);
+    lcd.drawString(s, x, y, FONT);
 }
 
-static void drawStatus() {
-    lcd.fillRect(0, 28, 320, 14, TFT_BLACK);
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, TFT_BLACK);
-    lcd.setCursor(6, 31);
-    lcd.printf("%lus", (unsigned long)(costMs / 1000));
-    lcd.setCursor(56, 31);
-    lcd.print(http.forceHttps ? "HTTPS" : "HTTP");
-    lcd.setCursor(104, 31);
-    lcd.printf("heap %uK", (unsigned)(ESP.getFreeHeap() / 1024));
-    lcd.setCursor(268, 31);
-    lcd.printf("%d/%d", pageIdx + 1, pageNum);
+// 右边界对齐（数字列用，位数不同也能对齐）
+static void textR(int xRight, int y, const char *s, uint16_t fg, uint16_t bg) {
+    lcd.setTextColor(fg, bg);
+    lcd.drawString(s, xRight - lcd.textWidth(s, FONT), y, FONT);
+}
+
+static void drawTitle() {
+    lcd.fillRect(0, 0, 320, 30, C_BAR);
+    text(8, 7, "股票前景", TFT_WHITE, C_BAR);
+
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%lus %s %d/%d", (unsigned long)(costMs / 1000),
+             http.forceHttps ? "HTTPS" : "HTTP", pageIdx + 1, pageNum);
+    textR(312, 7, buf, C_DIM, C_BAR);
 }
 
 static void drawHeadRow() {
-    lcd.fillRect(0, 42, 320, 12, TFT_BLACK);
-    drawCN(lcd, 18, 42, "名称", C_DIM, TFT_BLACK);
-    drawCN(lcd, 88, 42, "评分", C_DIM, TFT_BLACK);
-    drawCN(lcd, 148, 42, "涨跌", C_DIM, TFT_BLACK);
-    drawCN(lcd, 228, 42, "代码", C_DIM, TFT_BLACK);
+    lcd.fillRect(0, 32, 320, 18, TFT_BLACK);
+    text(24, 32, "名称", C_DIM, TFT_BLACK);
+    textR(152, 32, "评分", C_DIM, TFT_BLACK);
+    textR(236, 32, "涨跌", C_DIM, TFT_BLACK);
+    textR(312, 32, "代码", C_DIM, TFT_BLACK);
 }
 
 static void drawRow(int r, int rank, int i) {
     int y = TAB_Y + r * ROW_H;
+    int ty = y + 4;
     lcd.fillRect(0, y, 320, ROW_H, TFT_BLACK);
 
     const Result &q = res[i];
+    char buf[24];
 
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, TFT_BLACK);
-    lcd.setCursor(4, y + 8);
-    lcd.printf("%2d", rank);
+    snprintf(buf, sizeof(buf), "%d", rank);
+    textR(20, ty, buf, C_DIM, TFT_BLACK);
 
-    if (q.name[0]) drawCNn(lcd, 18, y + 6, q.name, 5, TFT_WHITE, TFT_BLACK);
+    if (q.name[0]) text(24, ty, q.name, TFT_WHITE, TFT_BLACK);
 
     if (isnan(q.score)) {
-        lcd.setTextColor(C_DIM, TFT_BLACK);
-        lcd.setTextSize(2);
-        lcd.setCursor(88, y + 4);
-        lcd.print(" --");
+        textR(152, ty, "--", C_DIM, TFT_BLACK);
     } else {
         uint16_t col = (q.score >= 70) ? C_UP : (q.score >= 60 ? C_WARN : C_FLAT);
-        lcd.setTextColor(col, TFT_BLACK);
-        lcd.setTextSize(2);
-        lcd.setCursor(88, y + 4);
-        lcd.printf("%5.1f", q.score);
+        snprintf(buf, sizeof(buf), "%.1f", q.score);
+        textR(152, ty, buf, col, TFT_BLACK);
     }
 
     if (isnan(q.pct)) {
-        lcd.setTextColor(C_DIM, TFT_BLACK);
-        lcd.setTextSize(2);
-        lcd.setCursor(154, y + 4);
-        lcd.print("  --");
+        textR(236, ty, "--", C_DIM, TFT_BLACK);
     } else {
         uint16_t col = (q.pct > 0.0005f) ? C_UP : (q.pct < -0.0005f ? C_DOWN : C_FLAT);
-        lcd.setTextColor(col, TFT_BLACK);
-        lcd.setTextSize(2);
-        lcd.setCursor(154, y + 4);
-        lcd.printf("%+5.1f%%", q.pct);
+        snprintf(buf, sizeof(buf), "%+.1f%%", q.pct);
+        textR(236, ty, buf, col, TFT_BLACK);
     }
 
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, TFT_BLACK);
-    lcd.setCursor(230, y + 8);
-    lcd.print(WATCH[i]);
+    textR(312, ty, WATCH[i], C_DIM, TFT_BLACK);
 }
 
 static void drawTable() {
@@ -171,19 +149,21 @@ static void drawTable() {
 }
 
 static void drawFooter() {
-    lcd.fillRect(0, 224, 320, 16, TFT_BLACK);
-    drawCN(lcd, 6, 226, "K0刷新 K1下页 K2上页", C_DIM, TFT_BLACK);
+    lcd.fillRect(0, 220, 320, 20, TFT_BLACK);
+    text(6, 222, "K0刷新 K1下页 K2上页", C_DIM, TFT_BLACK);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d/%d", okN, WATCH_N);
+    textR(312, 222, buf, C_DIM, TFT_BLACK);
 }
 
 static void drawProgress(int done, const char *label) {
-    lcd.fillRect(0, 224, 320, 16, TFT_BLACK);
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, TFT_BLACK);
-    lcd.setCursor(6, 227);
-    lcd.printf("%s %d/%d", label, done, WATCH_N);
-    lcd.fillRect(84, 230, 230, 4, lcd.color565(40, 40, 44));
-    int w = 230 * done / WATCH_N;
-    if (w > 0) lcd.fillRect(84, 230, w, 4, C_BAR);
+    lcd.fillRect(0, 220, 320, 20, TFT_BLACK);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%s %d/%d", label, done, WATCH_N);
+    text(6, 222, buf, C_DIM, TFT_BLACK);
+    lcd.fillRect(110, 228, 200, 5, lcd.color565(40, 40, 44));
+    int w = 200 * done / WATCH_N;
+    if (w > 0) lcd.fillRect(110, 228, w, 5, C_BAR);
 }
 
 // ------------------------------------------------------------ 数据抓取 ---
@@ -210,7 +190,8 @@ static void fetchSnapshot() {
         int idx = findWatch(sym);
         if (idx >= 0 && (q2 - q1) > 100) {
             String c = r.body.substring(q1 + 2, q2);
-            copyGBK(res[idx].name, nthField(c, 1), sizeof(res[idx].name));
+            // 名称：GBK -> UTF-8，最多 4 个汉字
+            gbkToUtf8(nthField(c, 1), res[idx].name, sizeof(res[idx].name), 4);
             float px = nthField(c, 3).toFloat();
             if (px > 0) res[idx].px = px;
             res[idx].pct = nthField(c, 32).toFloat();
@@ -277,7 +258,6 @@ static void refreshAll() {
     costMs = millis() - t0;
 
     drawTitle();
-    drawStatus();
     drawHeadRow();
     drawTable();
     drawFooter();
@@ -298,7 +278,7 @@ static void handleKeys() {
     if (c0 && !longFired && millis() - downAt > 3000) {
         longFired = true;
         lcd.fillScreen(TFT_BLACK);
-        drawCN(lcd, 40, 110, "重置配网", TFT_WHITE, TFT_BLACK);
+        text(110, 110, "重置配网", TFT_WHITE, TFT_BLACK);
         delay(700);
         portal.forget();
         ESP.restart();
@@ -309,12 +289,12 @@ static void handleKeys() {
 
     if (!c1 && p1 && pageNum > 0) {
         pageIdx = (pageIdx + 1) % pageNum;
-        drawStatus();
+        drawTitle();
         drawTable();
     }
     if (!c2 && p2 && pageNum > 0) {
         pageIdx = (pageIdx + pageNum - 1) % pageNum;
-        drawStatus();
+        drawTitle();
         drawTable();
     }
 
@@ -341,34 +321,31 @@ void setup() {
     lcd.init();
     lcd.setRotation(ATK_DEFAULT_ROTATION);
     lcd.fillScreen(TFT_BLACK);
+    lcd.setFont(FONT);
 
-    lcd.fillRect(0, 0, 320, 28, C_BAR);
-    drawCN(lcd, 8, 8, "股票前景", TFT_WHITE, C_BAR);
+    lcd.fillRect(0, 0, 320, 30, C_BAR);
+    text(8, 7, "股票前景", TFT_WHITE, C_BAR);
 
-    lcd.setTextSize(1);
-    lcd.setTextColor(C_DIM, TFT_BLACK);
-    lcd.setCursor(8, 60);
-    lcd.printf("PSRAM %uK  HEAP %uK",
-               (unsigned)(ESP.getPsramSize() / 1024),
-               (unsigned)(ESP.getFreeHeap() / 1024));
+    char buf[64];
+    snprintf(buf, sizeof(buf), "PSRAM %uK  HEAP %uK",
+             (unsigned)(ESP.getPsramSize() / 1024),
+             (unsigned)(ESP.getFreeHeap() / 1024));
+    text(8, 44, buf, C_DIM, TFT_BLACK);
 
     String ssid, pass;
     bool connected = false;
     if (portal.load(ssid, pass)) {
-        lcd.setCursor(8, 78);
-        lcd.print("connecting...");
+        text(8, 68, "connecting...", C_DIM, TFT_BLACK);
         connected = portal.tryConnect(ssid, pass);
     }
     if (!connected) {
-        lcd.setCursor(8, 96);
-        lcd.print("AP: ATK-BOX-Stock -> 192.168.4.1");
+        text(8, 92, "AP: ATK-BOX-Stock", C_WARN, TFT_BLACK);
+        text(8, 114, "连上后访问 192.168.4.1", C_DIM, TFT_BLACK);
         portal.startConfigPortal();
         ESP.restart();
     }
-    lcd.setCursor(8, 78);
-    lcd.print(WiFi.localIP().toString().c_str());
+    text(8, 68, WiFi.localIP().toString().c_str(), C_DIM, TFT_BLACK);
 
-    drawStatus();
     drawHeadRow();
     refreshAll();
 }

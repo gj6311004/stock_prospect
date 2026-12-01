@@ -5,5 +5,5 @@ dist/
 *.elf
 *.map
 
-# 云端生成的字库与标的池（每次构建由 tools/ 下的脚本产出）
-include/gb2312_glyphs.h
+# 注：include/gbk2uni.h 与 include/watchlist.h 都是随仓库提交的生成物，
+# 分别由 tools/gen_gbk_table.py / tools/make_watchlist.py 生成。不要手改。

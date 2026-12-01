@@ -33,19 +33,13 @@ jobs:
           key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
           restore-keys: ${{ runner.os }}-pio-
 
-      # 中文字库在云端生成：用开源的文泉驿字体渲染 GB2312 点阵，
-      # 本机不需要装字体，仓库也不必存放 170KB 的生成物
-      - name: 安装 pillow 与中文字体
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-wqy-zenhei
-          pip install pillow
-
-      - name: 生成标的池与中文字库
+      # 中文不用自己造字库：LovyanGFX 内置 efontCN_16（源自 /efont/，
+      # 7545 字形，压缩存 Flash）。接口返回的 GBK 名在运行时查
+      # include/gbk2uni.h 转 UTF-8，所以构建阶段不需要字体。
+      - name: 生成标的池
         run: |
           python tools/make_watchlist.py
-          python tools/gen_font.py --out include/gb2312_glyphs.h
-          ls -lh include/watchlist.h include/gb2312_glyphs.h
+          ls -lh include/watchlist.h include/gbk2uni.h
 
       - name: 安装依赖库
         run: pio pkg install -e atkb-box
@@ -64,7 +58,7 @@ jobs:
             --flash-mode dio --flash-size 16MB --flash-freq 80m \
             0x0 .pio/build/atkb-box/bootloader.bin \
             0x8000 .pio/build/atkb-box/partitions.bin \
-            0x10000 .pio/build/atkb-box/firmware.bin
+            0x20000 .pio/build/atkb-box/firmware.bin
 
       # dist/: 整片固件 + 可分文件烧录的三件套(只刷 app 可保留 WiFi 配置)
       - name: 整理固件产物
@@ -83,11 +77,3 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 90
-
-      # 字形快照：便于离线检查 12px 点阵是否清晰，不影响固件
-      - name: 上传字库快照
-        uses: actions/upload-artifact@v4
-        with:
-          name: font-snapshot
-          path: include/gb2312_glyphs.h
-          retention-days: 5
