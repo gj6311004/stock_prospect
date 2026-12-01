@@ -669,10 +669,20 @@ void setup() {
     text(8, 68, WiFi.localIP().toString().c_str(), C_DIM, TFT_BLACK);
 
     // 缓存要挂载，时间要同步：拿不到时间就不信任缓存，宁可慢
-    cacheBegin();
+    bool fsOk = cacheBegin();
     bool tOk = syncClock();
-    text(8, 92, tOk ? "缓存已就绪" : "时间未同步，本次全量", tOk ? C_DIM : C_WARN,
-         TFT_BLACK);
+    const char *msg;
+    uint16_t mcol = C_DIM;
+    if (!fsOk) {
+        msg = "缓存不可用, 每次全量";
+        mcol = C_WARN;
+    } else if (!tOk) {
+        msg = "时间未同步, 本次全量";
+        mcol = C_WARN;
+    } else {
+        msg = "缓存就绪";
+    }
+    text(8, 92, msg, mcol, TFT_BLACK);
 
     // 板载网页：手机同一 WiFi 下打开 IP 就能看全表、下 CSV
     web.begin(webCount, webRow, webMeta);
