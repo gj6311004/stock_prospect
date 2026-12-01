@@ -1,4 +1,4 @@
-﻿# 16MB Flash 分区表（N16R8）
+# 16MB Flash 分区表（N16R8）
 # 默认 8MB 模板只给 app 3.19MB，16MB 里有近 13MB 空着。
 # 这里给 app 6MB，剩下 9.9MB 留给 LittleFS：存日K历史、每日评分快照、网页资源。
 #
