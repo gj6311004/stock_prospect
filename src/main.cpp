@@ -33,6 +33,7 @@
 #include "score6.h"
 #include "em_fin.h"
 #include "cache.h"
+#include "web_admin.h"
 
 LGFX lcd;
 XL9555 atk_io;
@@ -79,6 +80,7 @@ static int      staleN = 0;           // 用了过期缓存（前一天的）
 
 static StockFin sFin;                 // 复用，避免每只都在栈上开 900 字节
 static FinFacts tmpFacts;             // 抓取中转，不完整时不落盘
+static WebAdmin web;                  // 板载网页：全表 + CSV
 
 // ------------------------------------------------------------ 小工具 ---
 
@@ -577,6 +579,50 @@ static void handleKeys() {
     p0 = c0; p1 = c1; p2 = c2;
 }
 
+// ---------------------------------------------------------------- 网页 ---
+// 网页只读取内存里的结果（order/res），不触发抓取，所以打不打开都不影响刷新
+
+static int webCount() { return WATCH_N; }
+
+static void webRow(int i, WebRow &o) {
+    if (i < 0 || i >= WATCH_N) return;
+    int k = order[i];
+    o.name  = res[k].name[0] ? res[k].name : WATCH[k];
+    o.code  = WATCH[k];
+    o.total = res[k].dim.total;
+    o.px    = res[k].px;
+    o.pct   = res[k].pct;
+    o.dim[0] = res[k].dim.growth;
+    o.dim[1] = res[k].dim.profit;
+    o.dim[2] = res[k].dim.quality;
+    o.dim[3] = res[k].dim.valuation;
+    o.dim[4] = res[k].dim.momentum;
+    o.dim[5] = res[k].dim.theme;
+}
+
+static char gMeta[160];
+
+static const char *webMeta() {
+    float sum = 0;
+    int n = 0;
+    for (int i = 0; i < WATCH_N; i++) {
+        float v = res[order[i]].dim.total;
+        if (!isnan(v)) { sum += v; n++; }
+    }
+    char tm[12] = "--:--";
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+        struct tm t;
+        localtime_r(&now, &t);
+        strftime(tm, sizeof(tm), "%m-%d %H:%M", &t);
+    }
+    snprintf(gMeta, sizeof(gMeta),
+             "%d 只 · 均分 %.1f · 更新 %s · 缓存 %d/%d%s",
+             n, n ? sum / (float)n : 0.0f, tm, cacheFinN, WATCH_N,
+             staleN > 0 ? " · 含过期" : "");
+    return gMeta;
+}
+
 // ---------------------------------------------------------------- 主流程 ---
 
 void setup() {
@@ -628,10 +674,16 @@ void setup() {
     text(8, 92, tOk ? "缓存已就绪" : "时间未同步，本次全量", tOk ? C_DIM : C_WARN,
          TFT_BLACK);
 
+    // 板载网页：手机同一 WiFi 下打开 IP 就能看全表、下 CSV
+    web.begin(webCount, webRow, webMeta);
+    snprintf(buf, sizeof(buf), "网页 http://%s", WiFi.localIP().toString().c_str());
+    text(8, 114, buf, C_DIM, TFT_BLACK);
+
     refreshAll(false);
 }
 
 void loop() {
+    web.loop();          // 先伺候网页请求，按键轮询晚 5ms 无所谓
     handleKeys();
-    delay(20);
+    delay(5);
 }
