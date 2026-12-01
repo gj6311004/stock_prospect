@@ -4,3 +4,6 @@ dist/
 *.bin
 *.elf
 *.map
+
+# 云端生成的字库与标的池（每次构建由 tools/ 下的脚本产出）
+include/gb2312_glyphs.h

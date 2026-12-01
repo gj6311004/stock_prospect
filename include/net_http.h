@@ -116,6 +116,11 @@ private:
                 if (n > (int)sizeof(buf)) n = sizeof(buf);
                 int got = c->read(buf, n);
                 if (got > 0) {
+                    // 一次到位地扩容，避免每个 512B 分片都 realloc 一遍
+                    int need = (int)raw.length() + got;
+                    if (need > (int)raw.capacity()) {
+                        raw.reserve(need + need / 2 + 256);
+                    }
                     raw.concat((const char *)buf, got);
                     lastData = millis();
                 }

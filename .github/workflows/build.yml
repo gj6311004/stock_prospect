@@ -33,6 +33,20 @@ jobs:
           key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
           restore-keys: ${{ runner.os }}-pio-
 
+      # 中文字库在云端生成：用开源的文泉驿字体渲染 GB2312 点阵，
+      # 本机不需要装字体，仓库也不必存放 170KB 的生成物
+      - name: 安装 pillow 与中文字体
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-wqy-zenhei
+          pip install pillow
+
+      - name: 生成标的池与中文字库
+        run: |
+          python tools/make_watchlist.py
+          python tools/gen_font.py --out include/gb2312_glyphs.h
+          ls -lh include/watchlist.h include/gb2312_glyphs.h
+
       - name: 安装依赖库
         run: pio pkg install -e atkb-box
 
