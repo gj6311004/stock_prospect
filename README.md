@@ -67,10 +67,29 @@ python -m esptool --chip esp32s3 -p COMx write-flash 0x0 atkb-box-stock-16MB.bin
 **只刷 app（保留 WiFi 配置）**
 ```bash
 python -m esptool --chip esp32s3 -p COMx write-flash \
-  0x0 bootloader.bin 0x8000 partitions.bin 0x10000 app-atkb-box.bin
+  0x0 bootloader.bin 0x8000 partitions.bin 0x20000 app-atkb-box.bin
 ```
 
+> app 起始从 `0x10000` 改成了 **`0x20000`**：自定义分区表里多了 `phy_init`
+> （射频校准，占 `0x10000–0x10FFF`），而 ESP-IDF 要求 app 偏移按 64KB 对齐，
+> 所以下一个可用边界是 `0x20000`，中间 60KB 是对齐留白。
+
 若烧录失败：按住 BOOT 再按 RESET 进入下载模式。
+
+## 分区表（16MB）
+
+| 偏移 | 分区 | 大小 | 用途 |
+|---|---|---|---|
+| `0x0000` | bootloader | 32KB | 二级引导 |
+| `0x8000` | partition table | 4KB | 分区表本体 |
+| `0x9000` | `nvs` | 20KB | WiFi 账号、自选股 |
+| `0xE000` | `otadata` | 8KB | 启动槽记录（为将来 OTA 预留） |
+| `0x10000` | `phy_init` | 4KB | 射频校准数据 |
+| `0x11000` | *(留白)* | 60KB | 64KB 对齐空洞 |
+| `0x20000` | `app0` | 6MB | 应用程序 |
+| `0x620000` | `littlefs` | 9.9MB | 日K历史、评分快照、网页资源 |
+
+默认的 `default_8MB.csv` 模板只给 app 3.19MB，16MB 里有近 13MB 从没被用过。
 
 ---
 
@@ -107,9 +126,14 @@ python -m esptool --chip esp32s3 -p COMx write-flash \
   若返回体缺少 `v_` / `hq_str_` 特征串（被劫持），自动升级 HTTPS 重试。
 - **K 线不走腾讯**：`web.ifzq.gtimg.cn` 明文请求会 302 跳转，所以主源换成新浪，
   东财做备用，两个都是明文。
-- **中文字库在云端生成**：`tools/gen_font.py` 用开源文泉驿字体渲染 GB2312 全部 6763 字
-  （12×12 点阵），产物 162KB 直接编译进 Flash。本机不必装字体，仓库也不存生成物；
-  改界面文案或换字体只需重跑构建。
+- **中文用库自带的 `efontCN_16`，不自己造字库**：LovyanGFX 内置的 `fonts::efontCN_16`
+  源自 [/efont/](http://kanji.zinbun.kyoto-u.ac.jp/~yasuoka/ftp/fonts/) 电子字体开放实验室
+  （2000–2003，BSD 类许可），7545 个字形，GB2312 的 6763 汉字全覆盖，u8g2 压缩格式
+  存 Flash 占 318KB。链接器只保留被引用的那一个变体，其余 19 个不会进固件。
+- **GBK → UTF-8 在入口转一次**：腾讯/新浪/东财返回的股票名是 GBK，而 efont 按 Unicode
+  索引。`include/gbk2uni.h` 是 126×191 的直查表（21791 项有效，47KB 驻 Flash），
+  由 `tools/gen_gbk_table.py` 生成并随仓库提交。转换后全链路只认 UTF-8，
+  源码里的中文常量也不必再转 GBK 转义。
 - **强制 `Accept-Encoding: identity`**：避免收到 gzip 无法解压。
 - **预留 PSRAM**：财务接口单只 84KB，后续用 ArduinoJson 的字段裁剪压到 6KB。
 
