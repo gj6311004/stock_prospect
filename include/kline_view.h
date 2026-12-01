@@ -3,15 +3,18 @@
 // 日 K 线页（viewMode == 2）
 //
 // 版面（320×240）：
-//   0..21    标题栏   名称 + 代码 | 60根 25-09~26-12
+//   0..21    标题栏   名称 + 代码 | 60天 25-09~26-12
 //   22..56   现价     32px 大字 + 涨跌
 //   60..188  K 线区   蜡烛 / 折线 + MA5/20/60 + 5 档价格刻度
 //   190..206 MA 数值
 //   208..222 区间统计 60日 / 回撤 / 年初至今
 //   224..239 页脚     按键提示
 //
-// 自适应：60 根以内画蜡烛（间距 ≥4px，实体 3px）；
-//         超过 60 根（120 档）间距只剩 2.2px，蜡烛会糊成一片，改画收盘折线。
+// 区间按自然日算：30 / 60 / 120 / 365 天。
+// 一年约 243 个交易日，320 根缓存够用；30 天只剩约 21 根，所以
+// 短档位的间距反而更大，蜡烛更宽。
+//
+// 自适应：间距 ≥3px 画蜡烛，否则（120/365 档）改画收盘折线。
 // ============================================================
 #include <Arduino.h>
 #include <math.h>
@@ -34,11 +37,11 @@ static inline float kNiceStep(float raw) {
     return pick * mag;
 }
 
-// range: 30 / 60 / 120（不足则用全部）
+// days: 30 / 60 / 120 / 365（自然日，不足则用全部）
 static void klineDraw(LGFX &lcd, const KBars &b,
                       const char *name, const char *code,
                       float px, float pct, float ret60, float dd, float ytd,
-                      int idx, int total, int range, const KPal &P)
+                      int idx, int total, int days, const KPal &P)
 {
     const int X0 = 4, X1 = 270, Y0 = 60, Y1 = 188;
 
@@ -53,13 +56,13 @@ static void klineDraw(LGFX &lcd, const KBars &b,
     lcd.drawString(code, 8 + nameW + 6, 3, &fonts::efontCN_16);
 
     char buf[48];
-    int start = (b.n > range) ? b.n - range : 0;
-    int cnt = b.n - start;
+    int start = kStartForDays(b, days);
+    int cnt = (b.n > start) ? b.n - start : 0;
     if (b.n > 0 && b.mon[start] && b.mon[b.n - 1]) {
-        snprintf(buf, sizeof(buf), "%d %02d-%02d~%02d-%02d",
-                 range, b.year[start], b.mon[start], b.year[b.n - 1], b.mon[b.n - 1]);
+        snprintf(buf, sizeof(buf), "%d天 %02d-%02d~%02d-%02d",
+                 days, b.year[start], b.mon[start], b.year[b.n - 1], b.mon[b.n - 1]);
     } else {
-        snprintf(buf, sizeof(buf), "%d", range);
+        snprintf(buf, sizeof(buf), "%d天", days);
     }
     lcd.setTextColor(P.dim, P.bar);
     lcd.drawRightString(buf, 312, 3, &fonts::efontCN_16);
@@ -219,8 +222,9 @@ static void klineDraw(LGFX &lcd, const KBars &b,
     // ---- 页脚 ----
     lcd.drawFastHLine(0, 222, 320, lcd.color565(34, 34, 38));
     lcd.setTextColor(P.dim, TFT_BLACK);
-    lcd.drawString(asCandle ? "K1/K2换 长按K1区间" : "K1/K2换股(折线)", 6, 224,
-                   &fonts::efontCN_16);
+    snprintf(buf, sizeof(buf), asCandle ? "K1/K2换股 长按K1/K2切区间"
+                                        : "K1/K2换股 长按K1/K2切区间(线)");
+    lcd.drawString(buf, 6, 224, &fonts::efontCN_16);
     snprintf(buf, sizeof(buf), "%d/%d", idx + 1, total);
     lcd.drawRightString(buf, 312, 224, &fonts::efontCN_16);
 }

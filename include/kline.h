@@ -5,9 +5,12 @@
 // 源序: 新浪(明文 HTTP, ~0.19s) → 东财(明文 HTTP, ~0.21s)
 // 腾讯 ifzq 走明文会 302 跳转，这里不用它。
 //
-// 320 根 × (开/高/低/收 4×4B + 年/月 2B) ≈ 5.7KB。
+// 320 根 × (开/高/低/收 4×4B + 年/月/日 3B) ≈ 6.0KB。
 // 打分只用 close；开高低是给 K 线页画蜡烛的，同一份响应里本来就有，
 // 不额外发请求，留着不亏。
+//
+// 320 个交易日 ≈ 15 个月，够 365 自然日那档用（一年约 243 个交易日），
+// 所以 datalen 不用加大。
 // ============================================================
 #include <Arduino.h>
 #include <math.h>
@@ -22,6 +25,7 @@ struct KBars {
     float   close[KLINE_MAX];
     uint8_t year[KLINE_MAX];      // 距 2000 年
     uint8_t mon[KLINE_MAX];       // 1-12，给 K 线页标起止月份
+    uint8_t day[KLINE_MAX];       // 1-31，"365 天"档要按自然日截窗口，只有年月不够
     int     n = 0;
 };
 
@@ -63,6 +67,7 @@ static inline int parseSinaKline(const String &body, KBars &out) {
         float cv = strtof(p + c1 + 9, nullptr);
         int yr = atoi(p + ds);
         int mo = atoi(p + ds + 5);
+        int dy = atoi(p + ds + 8);
 
         if (kbarOk(cv, yr)) {
             int i = out.n;
@@ -72,6 +77,7 @@ static inline int parseSinaKline(const String &body, KBars &out) {
             out.close[i] = cv;
             out.year[i]  = (uint8_t)(yr - 2000);
             out.mon[i]   = (uint8_t)(mo > 0 && mo <= 12 ? mo : 0);
+            out.day[i]   = (uint8_t)(dy > 0 && dy <= 31 ? dy : 0);
             out.n++;
         }
         pos = c1 + 9;
@@ -106,6 +112,7 @@ static inline int parseEmKline(const String &body, KBars &out) {
         float lv = strtof(p + c4 + 1, nullptr);
         int yr = atoi(p + q1 + 1);
         int mo = atoi(p + q1 + 6);
+        int dy = atoi(p + q1 + 9);
 
         if (kbarOk(cv, yr)) {
             int i = out.n;
@@ -115,6 +122,7 @@ static inline int parseEmKline(const String &body, KBars &out) {
             out.close[i] = cv;
             out.year[i]  = (uint8_t)(yr - 2000);
             out.mon[i]   = (uint8_t)(mo > 0 && mo <= 12 ? mo : 0);
+            out.day[i]   = (uint8_t)(dy > 0 && dy <= 31 ? dy : 0);
             out.n++;
         }
         pos = q2 + 1;
@@ -152,6 +160,38 @@ static inline bool fetchKline(Http &http, const char *sym, KBars &out) {
 }
 
 // -------------------------------------------------------------- 指标 ---
+// 日期 → 连续天数（Howard Hinnant 的 days_from_civil，公历，无闰年分支）
+static inline long kdaysFromCivil(int y, int m, int d) {
+    y -= (m <= 2);
+    long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097L + (long)doe - 719468L;
+}
+
+// 取"最近 days 个自然日"的起始下标。
+// K 线页的 30/60/120/365 都按自然日算，所以一年就是一年，
+// 不会变成 320 根（那已经是 15 个月了）。
+static inline int kStartForDays(const KBars &b, int days) {
+    int n = b.n;
+    if (n <= 0) return 0;
+    if (days <= 0) return n - 1;
+
+    int i = n - 1, guard = 0;
+    if (b.day[i] == 0 || b.mon[i] == 0) {          // 没日期就退回按根数
+        return (n > days) ? n - days : 0;
+    }
+    long last = kdaysFromCivil(2000 + b.year[i], b.mon[i], b.day[i]);
+    while (i > 0 && guard++ < KLINE_MAX) {
+        int j = i - 1;
+        if (b.day[j] == 0 || b.mon[j] == 0) break;
+        if (last - kdaysFromCivil(2000 + b.year[j], b.mon[j], b.day[j]) > days) break;
+        i = j;
+    }
+    return i;
+}
+
 static inline void computeStats(const KBars &b, KStats &st) {
     kstatsReset(st);
     int n = b.n;

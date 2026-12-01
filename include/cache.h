@@ -28,9 +28,10 @@
 
 #define CACHE_MAGIC 0x534B4331u     // "SKC1"
 #define CACHE_VER   1               // 财务事实记录
-// K 线单独一个版本号：加了 OHLC 之后旧文件字段对不上，
+// K 线单独一个版本号：字段一变（OHLC、加日期）旧文件就对不上，
 // 只让 K 线失效重抓（58 次 ≈ 30 秒），财务缓存不受牵连。
-#define KLINE_VER   2
+// v3：加了 day，为了"365 天"档按自然日截窗口。
+#define KLINE_VER   3
 
 static bool gFsOk = false;
 
@@ -154,7 +155,7 @@ static inline bool cacheWriteFin(const char *code, const FinFacts &in,
 }
 
 // -------------------------------------------------------- K 线缓存 ---
-// 320 根 × (4 个价格 × 4B + 年/月 2B) ≈ 5.7KB / 只
+// 320 根 × (4 个价格 × 4B + 年/月/日 3B) ≈ 6.0KB / 只
 
 struct KFile {
     CacheHead h;
@@ -165,6 +166,7 @@ struct KFile {
     float     close[KLINE_MAX];
     uint8_t   year[KLINE_MAX];
     uint8_t   mon[KLINE_MAX];
+    uint8_t   day[KLINE_MAX];
 };
 
 static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey) {
@@ -186,6 +188,7 @@ static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey)
     memcpy(out.close, kf.close, sizeof(float) * kf.n);
     memcpy(out.year,  kf.year,  kf.n);
     memcpy(out.mon,   kf.mon,   kf.n);
+    memcpy(out.day,   kf.day,   kf.n);
     dayKey = kf.h.dayKey;
     return true;
 }
@@ -219,6 +222,7 @@ static inline bool cacheWriteKline(const char *sym, const KBars &b,
     memcpy(kf.close, b.close, sizeof(float) * b.n);
     memcpy(kf.year,  b.year,  b.n);
     memcpy(kf.mon,   b.mon,   b.n);
+    memcpy(kf.day,   b.day,   b.n);
 
     File f = LittleFS.open(p, "w");
     if (!f) return false;

@@ -15,9 +15,11 @@
 // 中文：接口给 GBK，入口转 UTF-8，屏幕走 LovyanGFX 内置 efontCN_16
 //
 // 按键：K0 短按增量刷新 / K0 按住 1 秒强制重抓 / K0 长按3秒重配网
-//       K1 短按下页 / 长按进详情
+//       K1 短按下页 / 按住 0.8 秒进详情（到点即进，不必松手）
 //       K2 短按上页 / 长按 2 秒进日K线
-//       K线页：K1/K2 换股，长按K1 切区间(30/60/120)，K0 返回
+//       K线页：K1/K2 换股；长按K1 区间加一档，长按K2 减一档
+//              （30 → 60 → 120 → 365，K1 往后、K2 往前）
+//       K0 在任意页返回
 // ============================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -69,7 +71,7 @@ static int      pageIdx = 0;
 static int      pageNum = 1;
 static int      viewMode = 0;         // 0=排名表 1=个股详情 2=日K线
 static int      detailIdx = 0;        // 指向 order[] 的名次下标
-static int      klineRange = 60;      // 30 / 60 / 120
+static int      klineRange = 60;      // 自然日：30 / 60 / 120 / 365
 static int      klineFrom = 0;        // 0=从列表进 1=从详情进
 static KBars    kbars;                // 5.7KB，K 线页专用，不进栈
 static float    benchRet = NAN;
@@ -210,7 +212,7 @@ static void clearBody() {
 
 static void drawFooter() {
     lcd.fillRect(0, FOOT_Y, 320, 20, TFT_BLACK);
-    text(6, FOOT_Y + 2, "K0刷 K1/K2页 长K1详情", C_DIM, TFT_BLACK);
+    text(6, FOOT_Y + 2, "K0刷 K1/K2页 长K1详情 长K2线", C_DIM, TFT_BLACK);
     char buf[16];
     // 尾部 * 表示有标的是用前一天的缓存算的
     snprintf(buf, sizeof(buf), "%d/%d%s", okN, WATCH_N, staleN > 0 ? "*" : "");
@@ -351,6 +353,20 @@ static void drawList() {
     drawHeadRow();
     drawTable();
     drawFooter();
+}
+
+// K 线区间档位：按自然日。dir=+1 加一档（K1），dir=-1 减一档（K2）
+static const int KLINE_RANGES[] = {30, 60, 120, 365};
+#define KLINE_RANGE_N ((int)(sizeof(KLINE_RANGES) / sizeof(KLINE_RANGES[0])))
+
+static void klineShiftRange(int dir) {
+    int cur = KLINE_RANGE_N - 1;
+    for (int i = 0; i < KLINE_RANGE_N; i++) {
+        if (KLINE_RANGES[i] == klineRange) { cur = i; break; }
+    }
+    cur = (cur + dir + KLINE_RANGE_N) % KLINE_RANGE_N;   // 到头绕回，别夹死在两端
+    klineRange = KLINE_RANGES[cur];
+    drawKlinePage();                 // 只重画，K 线数据走当天缓存，不发请求
 }
 
 // ------------------------------------------------------------ 数据抓取 ---
@@ -552,7 +568,13 @@ static void handleKeys() {
     static bool p0 = false, p1 = false, p2 = false;
     static uint32_t d0 = 0, d1 = 0, d2 = 0;
     static bool longFired = false;
-    static bool k2Fired = false;      // K2 已触发"进 K 线"，松手时别再当短按
+    static bool k1Fired = false;      // K1 长按已触发，松手时别再当短按
+    static bool k2Fired = false;      // K2 长按已触发，松手时别再当短按
+
+    // 长按触发时间：K2 进 K 线要 2 秒（怕误触，K 线要拉数据）；
+    // K1/K2 在 K 线页切区间、K1 进详情都是"到点即生效"，0.8 秒。
+    const uint32_t HOLD_NAV   = 800;
+    const uint32_t HOLD_KLINE = 2000;
 
     bool c0 = (digitalRead(0) == LOW);
     bool c1 = atk_io.key1Down();
@@ -589,42 +611,48 @@ static void handleKeys() {
         }
     }
 
-    // ---- K1：列表翻页 / 长按进详情；详情与K线页是下一只 ----
-    if (c1 && !p1) d1 = millis();
-    if (!c1 && p1) {
-        uint32_t held = millis() - d1;
+    // ---- K1：短按翻页/下一只；按住 0.8 秒到点即触发，不用等松手 ----
+    //   列表 → 进详情（本页第一名）
+    //   详情 → 回列表
+    //   K线  → 区间加一档 30→60→120→365
+    if (c1 && !p1) { d1 = millis(); k1Fired = false; }
+    if (c1 && !k1Fired && millis() - d1 >= HOLD_NAV) {
+        k1Fired = true;
         if (viewMode == 2) {
-            if (held >= 700) {
-                // 长按切区间：30 → 60 → 120 → 30
-                klineRange = (klineRange == 30) ? 60 : (klineRange == 60) ? 120 : 30;
-                drawKlinePage();
-            } else {
-                detailIdx = (detailIdx + 1) % WATCH_N;
-                drawKlinePage();
-            }
+            klineShiftRange(+1);
         } else if (viewMode == 0) {
-            if (held >= 700) {
-                detailIdx = pageIdx * ROWS;
-                viewMode = 1;
-                drawDetail();
-            } else if (pageNum > 0) {
+            detailIdx = pageIdx * ROWS;      // 列表没有光标，取本页排名最高的那只
+            viewMode = 1;
+            drawDetail();
+        } else {
+            viewMode = 0;
+            pageIdx = detailIdx / ROWS;
+            drawList();
+        }
+    }
+    if (!c1 && p1 && !k1Fired) {
+        if (viewMode == 2) {
+            detailIdx = (detailIdx + 1) % WATCH_N;
+            drawKlinePage();
+        } else if (viewMode == 0) {
+            if (pageNum > 0) {
                 pageIdx = (pageIdx + 1) % pageNum;
                 drawTitle();
                 drawTable();
             }
-        } else if (held >= 700) {
-            viewMode = 0;
-            pageIdx = detailIdx / ROWS;
-            drawList();
         } else {
             detailIdx = (detailIdx + 1) % WATCH_N;
             drawDetail();
         }
     }
 
-    // ---- K2：短按上页/上一只；长按 2 秒进日 K 线 ----
+    // ---- K2：短按上页/上一只；长按 2 秒进日 K 线；K 线页内长按 0.8 秒区间减一档 ----
     if (c2 && !p2) { d2 = millis(); k2Fired = false; }
-    if (c2 && !k2Fired && viewMode != 2 && millis() - d2 >= 2000) {
+    if (c2 && !k2Fired && viewMode == 2 && millis() - d2 >= HOLD_NAV) {
+        k2Fired = true;
+        klineShiftRange(-1);                 // 和 K1 反向：365→120→60→30
+    }
+    if (c2 && !k2Fired && viewMode != 2 && millis() - d2 >= HOLD_KLINE) {
         k2Fired = true;
         if (viewMode == 0) {
             detailIdx = pageIdx * ROWS;      // 列表没有光标，取本页排名最高的那只
