@@ -63,6 +63,8 @@ static Result   res[WATCH_N];
 static int      order[WATCH_N];
 static int      pageIdx = 0;
 static int      pageNum = 1;
+static int      viewMode = 0;         // 0=排名表 1=个股详情
+static int      detailIdx = 0;        // 指向 order[] 的名次下标
 static float    benchRet = NAN;
 static uint32_t costMs = 0;
 static int      okN = 0;
@@ -200,7 +202,7 @@ static void clearBody() {
 
 static void drawFooter() {
     lcd.fillRect(0, FOOT_Y, 320, 20, TFT_BLACK);
-    text(6, FOOT_Y + 2, "K0刷新 K1/K2页", C_DIM, TFT_BLACK);
+    text(6, FOOT_Y + 2, "K0刷 K1/K2页 长K1详情", C_DIM, TFT_BLACK);
     char buf[16];
     // 尾部 * 表示有标的是用前一天的缓存算的
     snprintf(buf, sizeof(buf), "%d/%d%s", okN, WATCH_N, staleN > 0 ? "*" : "");
@@ -215,6 +217,97 @@ static void drawProgress(int done, const char *label) {
     lcd.fillRect(116, FOOT_Y + 8, 196, 5, lcd.color565(40, 40, 44));
     int w = 196 * done / WATCH_N;
     if (w > 0) lcd.fillRect(116, FOOT_Y + 8, w, 5, C_BAR);
+}
+
+// 分数配色：>=70 红（好）、60-70 橙、50-60 白、<50 绿（弱）
+static uint16_t scoreColor(float v) {
+    if (isnan(v)) return C_DIM;
+    if (v >= 70) return C_UP;
+    if (v >= 60) return C_WARN;
+    if (v >= 50) return C_FLAT;
+    return C_DOWN;
+}
+
+// ---------------------------------------------------------------- 详情页 ---
+// 布局：标题栏 0-29 / 名称行 34 / 六维 60-186（21px 行距）/ 综合 190 / 页脚 216
+static const char *DIM_NAME[6] = {"成长", "盈利", "质量", "估值", "趋势", "赛道"};
+
+static void drawDetail() {
+    if (detailIdx < 0) detailIdx = 0;
+    if (detailIdx >= WATCH_N) detailIdx = WATCH_N - 1;
+
+    int i = order[detailIdx];
+    const Result &q = res[i];
+    char buf[48];
+
+    lcd.fillRect(0, 0, 320, 240, TFT_BLACK);
+    lcd.fillRect(0, 0, 320, HEAD_Y, C_BAR);
+
+    snprintf(buf, sizeof(buf), "详情 %d/%d", detailIdx + 1, WATCH_N);
+    text(8, 7, buf, TFT_WHITE, C_BAR);
+    textR(312, 7, "K0返回", C_DIM, C_BAR);
+
+    // 名称 + 现价 + 涨跌
+    text(8, 34, q.name[0] ? q.name : WATCH[i], TFT_WHITE, TFT_BLACK);
+    uint16_t pcol = (q.pct > 0.0005f) ? C_UP : (q.pct < -0.0005f ? C_DOWN : C_FLAT);
+    if (!isnan(q.pct)) {
+        snprintf(buf, sizeof(buf), "%+.1f%%", q.pct);
+        textR(240, 34, buf, pcol, TFT_BLACK);
+    }
+    if (!isnan(q.px)) {
+        snprintf(buf, sizeof(buf), "%.2f", q.px);
+        textR(312, 34, buf, pcol, TFT_BLACK);
+    }
+
+    // 六维条形图
+    float vals[6] = {q.dim.growth, q.dim.profit, q.dim.quality,
+                     q.dim.valuation, q.dim.momentum, q.dim.theme};
+    int y = 60;
+    for (int d = 0; d < 6; d++) {
+        float v = vals[d];
+        text(8, y, DIM_NAME[d], C_DIM, TFT_BLACK);
+
+        if (isnan(v)) {
+            textR(104, y, "--", C_DIM, TFT_BLACK);
+        } else {
+            snprintf(buf, sizeof(buf), "%.1f", v);
+            textR(104, y, buf, scoreColor(v), TFT_BLACK);
+        }
+
+        lcd.fillRect(112, y + 6, 196, 8, lcd.color565(34, 34, 38));
+        if (!isnan(v)) {
+            int w = (int)(196.0f * clampS(v) / 100.0f);
+            if (w > 0) lcd.fillRect(112, y + 6, w, 8, scoreColor(v));
+        }
+        y += 21;
+    }
+
+    // 综合分 + 评级 + 名次
+    text(8, 190, "综合", TFT_WHITE, TFT_BLACK);
+    if (!isnan(q.dim.total)) {
+        snprintf(buf, sizeof(buf), "%.1f  %s", q.dim.total, gradeOf(q.dim.total));
+        textR(200, 190, buf, scoreColor(q.dim.total), TFT_BLACK);
+    } else {
+        textR(200, 190, "--", C_DIM, TFT_BLACK);
+    }
+    snprintf(buf, sizeof(buf), "第%d名", detailIdx + 1);
+    textR(312, 190, buf, C_DIM, TFT_BLACK);
+
+    // 页脚：趋势类原始数据，解释动量分从哪来
+    if (!isnan(q.ret60)) {
+        snprintf(buf, sizeof(buf), "60日%+.0f%% 回撤%.0f%%", q.ret60, q.dd);
+        textR(312, 216, buf, C_DIM, TFT_BLACK);
+    }
+    text(6, 216, "K1/K2切换", C_DIM, TFT_BLACK);
+}
+
+// 从详情返回、或刷新后重绘排名表（不重新取数）
+static void drawList() {
+    clearBody();
+    drawTitle();
+    drawHeadRow();
+    drawTable();
+    drawFooter();
 }
 
 // ------------------------------------------------------------ 数据抓取 ---
@@ -403,11 +496,8 @@ static void refreshAll(bool force = false) {
     if (pageIdx >= pageNum) pageIdx = 0;
     costMs = millis() - t0;
 
-    clearBody();
-    drawTitle();
-    drawHeadRow();
-    drawTable();
-    drawFooter();
+    if (viewMode == 1) drawDetail();
+    else drawList();
 
     Serial.printf("[refresh] %lums cache=%d kline=%d stale=%d ok=%d/%d\n",
                   (unsigned long)costMs, cacheFinN, cacheKlineN, staleN, okN, WATCH_N);
@@ -417,15 +507,16 @@ static void refreshAll(bool force = false) {
 
 static void handleKeys() {
     static bool p0 = false, p1 = false, p2 = false;
-    static uint32_t downAt = 0;
+    static uint32_t d0 = 0, d1 = 0;
     static bool longFired = false;
 
     bool c0 = (digitalRead(0) == LOW);
     bool c1 = atk_io.key1Down();
     bool c2 = atk_io.key2Down();
 
-    if (c0 && !p0) { downAt = millis(); longFired = false; }
-    if (c0 && !longFired && millis() - downAt > 3000) {
+    // ---- K0：列表页刷新 / 详情页返回；长按 3 秒重配网 ----
+    if (c0 && !p0) { d0 = millis(); longFired = false; }
+    if (c0 && !longFired && millis() - d0 > 3000) {
         longFired = true;
         lcd.fillScreen(TFT_BLACK);
         text(110, 110, "重置配网", TFT_WHITE, TFT_BLACK);
@@ -433,21 +524,54 @@ static void handleKeys() {
         portal.forget();
         ESP.restart();
     }
-    if (!c0 && p0 && !longFired && millis() - downAt > 40) {
-        // 短按走增量（有缓存就秒出），按住 1 秒以上强制重抓
-        bool force = (millis() - downAt) > 1000;
-        refreshAll(force);
+    if (!c0 && p0 && !longFired && millis() - d0 > 40) {
+        uint32_t held = millis() - d0;
+        if (viewMode == 1) {
+            viewMode = 0;
+            pageIdx = detailIdx / ROWS;
+            drawList();
+        } else {
+            // 短按走增量（有缓存就秒出），按住 1 秒以上强制重抓
+            refreshAll(held > 1000);
+        }
     }
 
-    if (!c1 && p1 && pageNum > 0) {
-        pageIdx = (pageIdx + 1) % pageNum;
-        drawTitle();
-        drawTable();
+    // ---- K1：列表翻页 / 长按进详情；详情里是下一只 ----
+    if (c1 && !p1) d1 = millis();
+    if (!c1 && p1) {
+        uint32_t held = millis() - d1;
+        if (viewMode == 0) {
+            if (held >= 700) {
+                detailIdx = pageIdx * ROWS;
+                viewMode = 1;
+                drawDetail();
+            } else if (pageNum > 0) {
+                pageIdx = (pageIdx + 1) % pageNum;
+                drawTitle();
+                drawTable();
+            }
+        } else if (held >= 700) {
+            viewMode = 0;
+            pageIdx = detailIdx / ROWS;
+            drawList();
+        } else {
+            detailIdx = (detailIdx + 1) % WATCH_N;
+            drawDetail();
+        }
     }
-    if (!c2 && p2 && pageNum > 0) {
-        pageIdx = (pageIdx + pageNum - 1) % pageNum;
-        drawTitle();
-        drawTable();
+
+    // ---- K2：列表上一页；详情里是上一只 ----
+    if (!c2 && p2) {
+        if (viewMode == 0) {
+            if (pageNum > 0) {
+                pageIdx = (pageIdx + pageNum - 1) % pageNum;
+                drawTitle();
+                drawTable();
+            }
+        } else {
+            detailIdx = (detailIdx + WATCH_N - 1) % WATCH_N;
+            drawDetail();
+        }
     }
 
     p0 = c0; p1 = c1; p2 = c2;
