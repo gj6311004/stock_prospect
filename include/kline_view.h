@@ -135,8 +135,9 @@ static void klineDraw(LGFX &lcd, const KBars &b,
     auto xOf = [&](int i) -> int { return X0 + (int)((i + 0.5f) * pitch); };
 
     if (asCandle) {
-        int bw = (int)(pitch * 0.62f);
-        if (bw < 1) bw = 1;
+        // 实体宽度：60 根时 pitch=4.43 → 3px（2px 看着像头发丝，3px 才看得出阴阳）
+        int bw = (int)(pitch * 0.72f + 0.5f);
+        if (bw < 2) bw = 2;
         for (int i = 0; i < cnt; i++) {
             int j = start + i;
             float o = b.open[j], h = b.high[j], l = b.low[j], c = b.close[j];
