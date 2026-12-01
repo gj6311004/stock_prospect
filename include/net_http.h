@@ -107,7 +107,8 @@ private:
         c->print(req);
 
         String raw;
-        raw.reserve(8192);
+        int cap = 8192;
+        raw.reserve(cap);
         uint8_t buf[512];
         uint32_t lastData = millis();
         while (millis() - t0 < timeoutMs) {
@@ -118,8 +119,9 @@ private:
                 if (got > 0) {
                     // 一次到位地扩容，避免每个 512B 分片都 realloc 一遍
                     int need = (int)raw.length() + got;
-                    if (need > (int)raw.capacity()) {
-                        raw.reserve(need + need / 2 + 256);
+                    if (need > cap) {
+                        cap = need + need / 2 + 256;
+                        raw.reserve(cap);
                     }
                     raw.concat((const char *)buf, got);
                     lastData = millis();
