@@ -1,0 +1,71 @@
+name: Build Stock Analyzer Firmware
+
+# 在 GitHub 云端编译, 本地无需安装 PlatformIO / ESP-IDF
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装 PlatformIO
+        run: pip install platformio
+
+      # 缓存平台/工具链/库, 让后续编译快很多
+      - name: 缓存 PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/platforms
+            ~/.platformio/packages
+            ~/.platformio/libdeps
+            .pio
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
+          restore-keys: ${{ runner.os }}-pio-
+
+      - name: 安装依赖库
+        run: pio pkg install -e atkb-box
+
+      - name: 编译固件
+        run: pio run -e atkb-box
+
+      - name: 安装 esptool
+        run: pip install esptool
+
+      # 合成 0x0 起始的整片固件, 烧录时只需一个文件 + 一个地址
+      - name: 合并为单文件固件
+        run: |
+          python -m esptool --chip esp32s3 merge-bin \
+            -o atkb-box-stock-16MB.bin \
+            --flash-mode dio --flash-size 16MB --flash-freq 80m \
+            0x0 .pio/build/atkb-box/bootloader.bin \
+            0x8000 .pio/build/atkb-box/partitions.bin \
+            0x10000 .pio/build/atkb-box/firmware.bin
+
+      # dist/: 整片固件 + 可分文件烧录的三件套(只刷 app 可保留 WiFi 配置)
+      - name: 整理固件产物
+        run: |
+          mkdir -p dist
+          cp atkb-box-stock-16MB.bin dist/
+          cp .pio/build/atkb-box/firmware.bin dist/app-atkb-box.bin
+          cp .pio/build/atkb-box/partitions.bin dist/partitions.bin
+          cp .pio/build/atkb-box/bootloader.bin dist/bootloader.bin
+          ls -lh dist/
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: atkb-box-stock-firmware
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
