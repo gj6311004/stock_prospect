@@ -14,7 +14,8 @@
 //
 // 中文：接口给 GBK，入口转 UTF-8，屏幕走 LovyanGFX 内置 efontCN_16
 //
-// 按键：K0 短按增量刷新 / K0 按住 1 秒强制重抓 / K0 长按3秒重配网
+// 按键：K0 短按增量刷新 / K0 按住 1 秒强制重抓
+//       K0 长按 3 秒 → 弹"重置配网"确认页（K1 确认 / K2 取消 / 15 秒自动取消）
 //       K1 短按下页 / 按住 0.8 秒进详情（到点即进，不必松手）
 //       K2 短按上页 / 长按 2 秒进日K线
 //       K线页：K1/K2 换股；长按K1 区间加一档，长按K2 减一档
@@ -562,6 +563,53 @@ static void refreshAll(bool force = false) {
                   (unsigned long)costMs, cacheFinN, cacheKlineN, staleN, okN, WATCH_N);
 }
 
+// -------------------------------------------------- 配网重置确认页 ---
+// 以前 K0 按满 3 秒就直接 forget() 重启，屏幕上只有 0.7 秒闪一下。
+// 可 K0 短按是刷新、按住 1 秒是强制重抓，想强刷时手一抖按过头就把 WiFi 弄丢了，
+// 代价是重新配网。所以改成到点先弹确认页：
+//   K1 确认 / K2 取消 / 15 秒不操作自动取消
+static int      confirmMode = 0;          // 0=无 1=等待确认
+static uint32_t confirmEndMs = 0;
+static int      confirmSecShown = -1;
+
+static void drawConfirmReset() {
+    lcd.fillRect(0, 0, 320, 240, TFT_BLACK);
+    lcd.fillRect(0, 0, 320, HEAD_Y, C_BAR);
+    text(8, 7, "重置配网", TFT_WHITE, C_BAR);
+    textR(312, 7, "需确认", C_WARN, C_BAR);
+
+    text(8, 52, "将清除保存的 WiFi", TFT_WHITE, TFT_BLACK);
+    text(8, 76, "重启后开热点重新配网", TFT_WHITE, TFT_BLACK);
+
+    uint16_t box = lcd.color565(26, 26, 30);
+    lcd.fillRect(0, 116, 320, 44, box);
+    text(12, 128, "K1 确认", C_UP, box);
+    text(140, 128, "K2 取消", C_FLAT, box);
+
+    confirmSecShown = -1;                 // 让倒计时那一行下一轮重画
+}
+
+// 只剩几秒：每秒重画一次，让人知道它真会自己取消
+static void drawConfirmLeft() {
+    uint32_t now = millis();
+    int left = (confirmEndMs > now) ? (int)((confirmEndMs - now + 999) / 1000) : 0;
+    if (left == confirmSecShown) return;
+    confirmSecShown = left;
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d 秒后自动取消", left);
+    lcd.fillRect(0, 180, 320, 22, TFT_BLACK);
+    text(8, 182, buf, left <= 3 ? C_WARN : C_DIM, TFT_BLACK);
+}
+
+// 取消 / 超时：回到进来时那一页（数据都在内存里，不重新取数）
+static void confirmCancel() {
+    confirmMode = 0;
+    if (viewMode == 2)      drawKlinePage();
+    else if (viewMode == 1) drawDetail();
+    else                    drawList();
+}
+
 // ---------------------------------------------------------------- 按键 ---
 
 static void handleKeys() {
@@ -580,15 +628,35 @@ static void handleKeys() {
     bool c1 = atk_io.key1Down();
     bool c2 = atk_io.key2Down();
 
-    // ---- K0：列表页刷新 / 详情页与K线页返回；长按 3 秒重配网 ----
+    // ---- 确认页优先：只认 K1 确认 / K2 取消（K0 也当取消），其余全屏蔽 ----
+    // 进来时手还按在 K0 上，所以这里只认"按下沿"，一直按着不算。
+    if (confirmMode) {
+        if (c1 && !p1) {
+            lcd.fillRect(0, 180, 320, 22, TFT_BLACK);
+            text(8, 182, "正在清除...", C_WARN, TFT_BLACK);
+            portal.forget();
+            delay(400);
+            ESP.restart();
+        } else if ((c2 && !p2) || (c0 && !p0)) {
+            confirmCancel();
+        } else if (millis() >= confirmEndMs) {
+            confirmCancel();
+        } else {
+            drawConfirmLeft();
+        }
+        p0 = c0; p1 = c1; p2 = c2;
+        return;
+    }
+
+    // ---- K0：列表页刷新 / 详情页与K线页返回；长按 3 秒弹重配网确认 ----
     if (c0 && !p0) { d0 = millis(); longFired = false; }
     if (c0 && !longFired && millis() - d0 > 3000) {
         longFired = true;
-        lcd.fillScreen(TFT_BLACK);
-        text(110, 110, "重置配网", TFT_WHITE, TFT_BLACK);
-        delay(700);
-        portal.forget();
-        ESP.restart();
+        confirmMode = 1;
+        confirmEndMs = millis() + 15000;
+        drawConfirmReset();
+        p0 = c0; p1 = c1; p2 = c2;
+        return;                 // 别让同一次 hold 再落进下面的短按逻辑
     }
     if (!c0 && p0 && !longFired && millis() - d0 > 40) {
         uint32_t held = millis() - d0;
