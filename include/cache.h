@@ -116,6 +116,14 @@ static inline String klinePath(const char *sym) {
     return p;
 }
 
+// 从标的池里删掉一只时顺手清缓存。
+// 不删也不会坏，但 200 只的池子反复换股，几十个 6KB 的死文件慢慢就堆起来了。
+static inline void cacheDrop(const char *code, const char *sym) {
+    if (!gFsOk) return;
+    LittleFS.remove(finPath(code));
+    LittleFS.remove(klinePath(sym));
+}
+
 // 读出记录；dayKey 一并返回，由调用方判断是否当天
 static inline bool cacheReadFin(const char *code, FinFacts &out, uint32_t &dayKey) {
     if (!gFsOk) return false;

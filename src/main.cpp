@@ -31,7 +31,7 @@
 #include "atk_hardware.h"
 #include "wifi_portal.h"
 #include "net_http.h"
-#include "watchlist.h"
+#include "watchlist_store.h"       // 运行时标的池（LittleFS + 网页可增删）
 #include "gbk_text.h"
 #include "kline.h"
 #include "kline_view.h"
@@ -66,8 +66,10 @@ struct Result {
     bool     ok = false;
 };
 
-static Result   res[WATCH_N];
-static int      order[WATCH_N];
+// 按上限分配，实际只用前 WATCH_N 个。
+// 256 × 92B ≈ 23KB，换掉的是"改一只股票就要重编译"的麻烦，划算。
+static Result   res[WATCH_MAX];
+static int      order[WATCH_MAX];
 static int      pageIdx = 0;
 static int      pageNum = 1;
 static int      viewMode = 0;         // 0=排名表 1=个股详情 2=日K线
@@ -78,6 +80,11 @@ static KBars    kbars;                // 5.7KB，K 线页专用，不进栈
 static float    benchRet = NAN;
 static uint32_t costMs = 0;
 static int      okN = 0;
+
+// 网页改过标的池（增/删），等这一轮请求收尾再重算。
+// 直接在 HTTP 回调里 refreshAll 会把浏览器卡到超时，所以只立个旗。
+static int      gNeedRefresh = 0;     // 0=无事 1=增量刷新 2=强制重抓
+static bool     gNameDirty = false;   // 快照学到了真名，需要回写 watchlist.txt
 
 // ---- 缓存状态（本次刷新统计） ----
 static uint32_t gDayKey = 0;          // 0 = 时间不可用，缓存全失效
@@ -94,10 +101,7 @@ static WebAdmin web;                  // 板载网页：全表 + CSV
 // ------------------------------------------------------------ 小工具 ---
 
 static int findWatch(const String &sym) {
-    for (int i = 0; i < WATCH_N; i++) {
-        if (sym == WATCH[i]) return i;
-    }
-    return -1;
+    return watchFind(sym.c_str());
 }
 
 static String nthField(const String &s, int n) {
@@ -117,13 +121,6 @@ static const char *marketOf(const char *sym) {
     if (sym[0] == 's' && sym[1] == 'h') return "SH";
     if (sym[0] == 'b' && sym[1] == 'j') return "BJ";
     return "SZ";
-}
-
-// 指数（sh000xxx 上证系列 / sz399xxx 深证系列）。
-// 注意 sz000977 这类是深市个股，不能只看 "000"，得连市场前缀一起判。
-static inline bool isIndexSym(const char *s) {
-    return (s[0] == 's' && s[1] == 'h' && s[2] == '0' && s[3] == '0' && s[4] == '0')
-        || (s[0] == 's' && s[1] == 'z' && s[2] == '3' && s[3] == '9' && s[4] == '9');
 }
 
 // ---------------------------------------------------------------- 绘制 ---
@@ -284,7 +281,8 @@ static void drawDetail() {
     drawClock(C_DIM, C_BAR);
 
     // 名称 + 现价 + 涨跌
-    text(8, 34, q.name[0] ? q.name : WATCH[i], TFT_WHITE, TFT_BLACK);
+    text(8, 34, q.name[0] ? q.name : (WNAME[i][0] ? WNAME[i] : WATCH[i]),
+         TFT_WHITE, TFT_BLACK);
     uint16_t pcol = (q.pct > 0.0005f) ? C_UP : (q.pct < -0.0005f ? C_DOWN : C_FLAT);
     if (!isnan(q.pct)) {
         snprintf(buf, sizeof(buf), "%+.1f%%", q.pct);
@@ -366,7 +364,8 @@ static void drawKlinePage() {
 
     KPal P = {C_BAR, C_DIM, C_UP, C_DOWN, C_FLAT, C_WARN};
     char nm[40];
-    snprintf(nm, sizeof(nm), "%s", q.name[0] ? q.name : WATCH[i]);
+    snprintf(nm, sizeof(nm), "%s",
+             q.name[0] ? q.name : (WNAME[i][0] ? WNAME[i] : WATCH[i]));
 
     klineDraw(lcd, kbars, nm, WATCH[i] + 2,
               q.px, q.pct, q.ret60, q.dd, q.ytd,
@@ -399,38 +398,48 @@ static void klineShiftRange(int dir) {
 // ------------------------------------------------------------ 数据抓取 ---
 
 // 快照：name / px / pct / pe / pb 一次拿全
+//
+// 分批 60 只：拼成一条 URL 的话，200 只就是 1800 字节，
+// 有些网关/中间设备会直接掐掉超长 GET。60 只 ≈ 565 字节，稳妥。
 static void fetchSnapshot(float *peArr, float *pbArr) {
-    String url = "http://qt.gtimg.cn/q=";
-    for (int i = 0; i < WATCH_N; i++) {
-        if (i) url += ",";
-        url += WATCH[i];
-    }
-    HttpResp r = http.get(url, "https://gu.qq.com/", 15000);
-    if (!r.ok()) return;
+    const int BATCH = 60;
+    for (int base = 0; base < WATCH_N; base += BATCH) {
+        int end = base + BATCH;
+        if (end > WATCH_N) end = WATCH_N;
 
-    int pos = 0, guard = 0;
-    while (guard++ < WATCH_N * 2) {
-        int v = r.body.indexOf("v_", pos);
-        if (v < 0) break;
-        int q1 = r.body.indexOf("=\"", v);
-        if (q1 < 0) break;
-        int q2 = r.body.indexOf('"', q1 + 2);
-        if (q2 < 0) break;
-
-        String sym = r.body.substring(v + 2, q1);
-        int idx = findWatch(sym);
-        if (idx >= 0 && (q2 - q1) > 100) {
-            String c = r.body.substring(q1 + 2, q2);
-            gbkToUtf8(nthField(c, 1), res[idx].name, sizeof(res[idx].name), 4);
-            float px = nthField(c, 3).toFloat();
-            if (px > 0) res[idx].px = px;
-            res[idx].pct = nthField(c, 32).toFloat();
-            float pe = nthField(c, 39).toFloat();
-            float pb = nthField(c, 46).toFloat();
-            peArr[idx] = (pe > 0) ? pe : NAN;
-            pbArr[idx] = (pb > 0) ? pb : NAN;
+        String url = "http://qt.gtimg.cn/q=";
+        for (int i = base; i < end; i++) {
+            if (i > base) url += ",";
+            url += WATCH[i];
         }
-        pos = q2 + 1;
+        HttpResp r = http.get(url, "https://gu.qq.com/", 15000);
+        if (!r.ok()) continue;
+
+        int pos = 0, guard = 0;
+        while (guard++ < (end - base) * 2) {
+            int v = r.body.indexOf("v_", pos);
+            if (v < 0) break;
+            int q1 = r.body.indexOf("=\"", v);
+            if (q1 < 0) break;
+            int q2 = r.body.indexOf('"', q1 + 2);
+            if (q2 < 0) break;
+
+            String sym = r.body.substring(v + 2, q1);
+            int idx = findWatch(sym);
+            if (idx >= 0 && (q2 - q1) > 100) {
+                String c = r.body.substring(q1 + 2, q2);
+                gbkToUtf8(nthField(c, 1), res[idx].name, sizeof(res[idx].name), 4);
+                if (watchFixName(idx, res[idx].name)) gNameDirty = true;
+                float px = nthField(c, 3).toFloat();
+                if (px > 0) res[idx].px = px;
+                res[idx].pct = nthField(c, 32).toFloat();
+                float pe = nthField(c, 39).toFloat();
+                float pb = nthField(c, 46).toFloat();
+                peArr[idx] = (pe > 0) ? pe : NAN;
+                pbArr[idx] = (pb > 0) ? pb : NAN;
+            }
+            pos = q2 + 1;
+        }
     }
 }
 
@@ -502,6 +511,16 @@ static void refreshAll(bool force = false) {
     gSession = inTradingSession();
     cacheFinN = cacheKlineN = staleN = 0;
 
+    // 网页上把股票删光了也别崩：下面到处是 / WATCH_N
+    if (WATCH_N <= 0) {
+        clearBody();
+        drawTitle();
+        drawFooter();
+        text(8, 100, "标的是空的", C_DIM, TFT_BLACK);
+        text(8, 124, "在网页上添加股票", C_DIM, TFT_BLACK);
+        return;
+    }
+
     clearBody();
     drawProgress(0, gDayKey ? "load" : "net");
 
@@ -520,28 +539,31 @@ static void refreshAll(bool force = false) {
     }
 
     // ---- 快照（全市场一次）+ PE/PB 分位 ----
-    static float peArr[WATCH_N], pbArr[WATCH_N];
-    static float pePct[WATCH_N], pbPct[WATCH_N];
+    static float peArr[WATCH_MAX], pbArr[WATCH_MAX];
+    static float pePct[WATCH_MAX], pbPct[WATCH_MAX];
     for (int i = 0; i < WATCH_N; i++) {
         peArr[i] = NAN;
         pbArr[i] = NAN;
     }
     fetchSnapshot(peArr, pbArr);
 
-    // 分位只在个股之间算，口径与 PC 版（gupiao.txt 里 54 只，不含指数）一致。
-    // 指数不能混进来：上证 16.7、深成指 34.1、创业板 43.5、科创50 102.3，
-    // 这四只插进去会把个股位次整体推高。航发动力 PE 133.9 在 54 只里是
-    // 79.6%（修正 0 分），混入指数后变 81.1%（修正 -6 分），估值直接差 6 分。
-    static bool skipIdx[WATCH_N];
-    for (int i = 0; i < WATCH_N; i++) skipIdx[i] = isIndexSym(WATCH[i]);
-    pctileOf(peArr, WATCH_N, pePct, skipIdx);
-    pctileOf(pbArr, WATCH_N, pbPct, skipIdx);
+    // 分位只在个股之间算。标的池里已经不会出现指数了（watchLoad 会把
+    // sh000xxx / sz399xxx 剔掉），所以这里不用再传排除表。
+    // 背景：上证 16.7、深成指 34.1、创业板 43.5、科创50 102.3 混进来，
+    // 会把个股位次整体推高 —— 航发动力因此从 79.6% 跳到 81.1%，
+    // 正好跨过 80% 那条线，估值差了 6 分。
+    pctileOf(peArr, WATCH_N, pePct, nullptr);
+    pctileOf(pbArr, WATCH_N, pbPct, nullptr);
 
     // ---- 逐只：K线 + 财务 + 打分 ----
     okN = 0;
     for (int i = 0; i < WATCH_N; i++) {
         res[i].dim = DimScores();
         res[i].ok = false;
+        // 快照没拿到名字时，先用池子里存的名字顶上（新加的股票、或断网时）
+        if (!res[i].name[0] && WNAME[i][0]) {
+            snprintf(res[i].name, sizeof(res[i].name), "%s", WNAME[i]);
+        }
 
         static KBars b;
         int ksrc = getKline(WATCH[i], b);
@@ -585,8 +607,12 @@ static void refreshAll(bool force = false) {
 
     sortByScore();
     pageNum = (WATCH_N + ROWS - 1) / ROWS;
+    if (pageNum < 1) pageNum = 1;
     if (pageIdx >= pageNum) pageIdx = 0;
     costMs = millis() - t0;
+
+    // 新加的股票当时只存了代码，快照里学到真名后回写一次就够了
+    if (gNameDirty) { watchSave(); gNameDirty = false; }
 
     if (viewMode == 1) drawDetail();
     else drawList();
@@ -789,12 +815,75 @@ static void handleKeys() {
 // ---------------------------------------------------------------- 网页 ---
 // 网页只读取内存里的结果（order/res），不触发抓取，所以打不打开都不影响刷新
 
+// 加股票时抓一次名字（GBK → UTF-8）。
+// 抓不到也照加：名字留空，等下一次 refreshAll 的快照回填。
+static bool fetchOneName(const char *sym, char *out, size_t outLen) {
+    String url = "http://qt.gtimg.cn/q=";
+    url += sym;
+    HttpResp r = http.get(url, "https://gu.qq.com/", 8000);
+    if (!r.ok()) return false;
+    int q1 = r.body.indexOf("=\"");
+    if (q1 < 0) return false;
+    int q2 = r.body.indexOf('"', q1 + 2);
+    if (q2 < 0 || q2 - q1 < 20) return false;
+    String c = r.body.substring(q1 + 2, q2);
+    String nm = nthField(c, 1);
+    if (!nm.length()) return false;
+    gbkToUtf8(nm, out, outLen, 8);
+    return out[0] != 0;
+}
+
+static int webAddStock(const char *in, char *msg, int msgLen) {
+    char sym[10];
+    if (!watchNormalize(in, sym, sizeof(sym))) {
+        snprintf(msg, msgLen, "代码格式不对，要 6 位数字");
+        return WADD_BAD;
+    }
+    if (isIndexSym(sym)) {
+        snprintf(msg, msgLen, "指数不参与打分");
+        return WADD_BAD;
+    }
+    if (watchFind(sym) >= 0) {
+        snprintf(msg, msgLen, "%s 已经在列表里", sym);
+        return WADD_DUP;
+    }
+    if (WATCH_N >= WATCH_MAX) {
+        snprintf(msg, msgLen, "最多 %d 只，先删掉几只", WATCH_MAX);
+        return WADD_FULL;
+    }
+
+    char nm[36] = {0};
+    fetchOneName(sym, nm, sizeof(nm));          // 失败就留空，刷新时补
+
+    int rc = watchAdd(sym, nm[0] ? nm : nullptr);
+    if (rc == WADD_OK) {
+        snprintf(msg, msgLen, "已添加 %s %s", nm[0] ? nm : "新股", sym);
+        gNeedRefresh = 1;
+    } else if (rc == WADD_IO) {
+        snprintf(msg, msgLen, "写闪存失败，请重试");
+    } else {
+        snprintf(msg, msgLen, "添加失败");
+    }
+    return rc;
+}
+
+static bool webDelStock(const char *sym) {
+    int i = watchFind(sym);
+    if (i < 0) return false;
+    bool ok = watchDel(i);
+    if (ok) {
+        cacheDrop(sym + 2, sym);     // 顺手清掉它的 K 线和财务缓存
+        gNeedRefresh = 1;
+    }
+    return ok;
+}
+
 static int webCount() { return WATCH_N; }
 
 static void webRow(int i, WebRow &o) {
     if (i < 0 || i >= WATCH_N) return;
     int k = order[i];
-    o.name  = res[k].name[0] ? res[k].name : WATCH[k];
+    o.name  = res[k].name[0] ? res[k].name : (WNAME[k][0] ? WNAME[k] : WATCH[k]);
     o.code  = WATCH[k];
     o.total = res[k].dim.total;
     o.px    = res[k].px;
@@ -878,6 +967,10 @@ void setup() {
     // 缓存要挂载，时间要同步：拿不到时间就不信任缓存，宁可慢
     bool fsOk = cacheBegin();
     bool tOk = syncClock();
+
+    // 标的池要等 LittleFS 挂上才能读。挂不上也没关系：
+    // watchLoad 会退回内置默认表，只是这次的增删存不下来。
+    watchLoad();
     const char *msg;
     uint16_t mcol = C_DIM;
     if (!fsOk) {
@@ -891,8 +984,8 @@ void setup() {
     }
     text(8, 92, msg, mcol, TFT_BLACK);
 
-    // 板载网页：手机同一 WiFi 下打开 IP 就能看全表、下 CSV
-    web.begin(webCount, webRow, webMeta);
+    // 板载网页：手机同一 WiFi 下打开 IP 就能看全表、下 CSV、加删股票
+    web.begin(webCount, webRow, webMeta, webAddStock, webDelStock);
     snprintf(buf, sizeof(buf), "网页 http://%s", WiFi.localIP().toString().c_str());
     text(8, 114, buf, C_DIM, TFT_BLACK);
 
@@ -901,6 +994,20 @@ void setup() {
 
 void loop() {
     web.loop();          // 先伺候网页请求，按键轮询晚 5ms 无所谓
+
+    // 网页上加了 / 删了股票：先空转 1.5 秒把浏览器那边的响应发完，
+    // 再进 refreshAll（200 只可能阻塞几十秒）。在回调里直接调会把页面卡到超时。
+    if (gNeedRefresh) {
+        int mode = gNeedRefresh;
+        gNeedRefresh = 0;
+        uint32_t t = millis();
+        while (millis() - t < 1500) {
+            web.loop();
+            delay(5);
+        }
+        refreshAll(mode == 2);
+    }
+
     handleKeys();
 
     // 标题栏的钟：分钟一变就重画一次（整条重绘，只 30px 高，不闪）

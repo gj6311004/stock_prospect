@@ -176,9 +176,11 @@ static inline DimScores scoreAll(const Metrics &m, const KStats &st, float rel60
 static inline void pctileOf(const float *vals, int n, float *out,
                             const bool *exclude = nullptr) {
     for (int i = 0; i < n; i++) out[i] = NAN;
-    int idx[128];
+    // 256 = WATCH_MAX。以前写死 128，池子扩到 200 只时后 72 只会拿不到分位，
+    // 估值修正直接失效 —— 这种"只在扩池后才出现"的问题最难查。
+    int idx[256];
     int cnt = 0;
-    for (int i = 0; i < n && cnt < 128; i++) {
+    for (int i = 0; i < n && cnt < 256; i++) {
         if (exclude && exclude[i]) continue;
         if (!isnan(vals[i]) && vals[i] > 0) idx[cnt++] = i;
     }
