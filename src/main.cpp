@@ -85,6 +85,8 @@ static int      okN = 0;
 // 直接在 HTTP 回调里 refreshAll 会把浏览器卡到超时，所以只立个旗。
 static int      gNeedRefresh = 0;     // 0=无事 1=增量刷新 2=强制重抓
 static bool     gNameDirty = false;   // 快照学到了真名，需要回写 watchlist.txt
+// 重算期间锁住增删：refreshAll 正在遍历 WATCH[]，这时候把它搬走会越界
+static bool     gBusy = false;
 
 // ---- 缓存状态（本次刷新统计） ----
 static uint32_t gDayKey = 0;          // 0 = 时间不可用，缓存全失效
@@ -521,6 +523,12 @@ static void refreshAll(bool force = false) {
         return;
     }
 
+    gBusy = true;
+
+    // 池子刚变过，order[] 里还是上一轮的索引（可能指到已删掉的位置）。
+    // 先恢复成恒等映射，网页在这期间翻看也不会读到越界项。
+    for (int i = 0; i < WATCH_N; i++) order[i] = i;
+
     clearBody();
     drawProgress(0, gDayKey ? "load" : "net");
 
@@ -603,6 +611,10 @@ static void refreshAll(bool force = false) {
         if (res[i].ok) okN++;
 
         drawProgress(i + 1, fsrc == SRC_CACHE ? "cache" : "score");
+
+        // 200 只要跑几分钟，期间不能让网页完全失联。
+        // 每 8 只放行一次请求 —— 这时候只是读，不会改池子（增删已被 gBusy 挡掉）。
+        if ((i & 7) == 7) web.loop();
     }
 
     sortByScore();
@@ -614,6 +626,7 @@ static void refreshAll(bool force = false) {
     // 新加的股票当时只存了代码，快照里学到真名后回写一次就够了
     if (gNameDirty) { watchSave(); gNameDirty = false; }
 
+    gBusy = false;
     if (viewMode == 1) drawDetail();
     else drawList();
 
@@ -834,6 +847,11 @@ static bool fetchOneName(const char *sym, char *out, size_t outLen) {
 }
 
 static int webAddStock(const char *in, char *msg, int msgLen) {
+    // 重算正在遍历 WATCH[]，这时候加/删会把下标搅乱
+    if (gBusy) {
+        snprintf(msg, msgLen, "正在重算，请稍候再试");
+        return -1;
+    }
     char sym[10];
     if (!watchNormalize(in, sym, sizeof(sym))) {
         snprintf(msg, msgLen, "代码格式不对，要 6 位数字");
@@ -868,6 +886,7 @@ static int webAddStock(const char *in, char *msg, int msgLen) {
 }
 
 static bool webDelStock(const char *sym) {
+    if (gBusy) return false;
     int i = watchFind(sym);
     if (i < 0) return false;
     bool ok = watchDel(i);

@@ -136,7 +136,7 @@ private:
             return;
         }
         bool ok = _del(sym.c_str());
-        sendResult(ok, ok ? "已删除" : "删除失败");
+        sendResult(ok, ok ? "已删除" : "没删掉，可能正在重算，稍后再试");
     }
 
     void handleRoot() {
