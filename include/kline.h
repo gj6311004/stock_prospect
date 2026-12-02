@@ -4,16 +4,18 @@
 //
 // 源序: 新浪 K 线(不复权, ~0.17s) → 只有在检测到除权时才补一张
 //       新浪前复权因子表(qfq.js, 675 字节, ~0.20s) 做换算
-//       两条都不成时，才落到东财 fqt=1(前复权)
+//       两条都不成 → 不动，用盘里上一次的旧 K 线（上层 SRC_STALE）
+//
+// 本文件只连新浪两个域名，不再碰东财（见 fetchKline 上方注释）。
 //
 // 前复权是必须的：除权日会出现"假跌"。乐鑫科技 2026 年 10 转 4，
 // 除权基准 170.00 → 121.07，不复权口径下年初至今算成 -3.2%，
 // 真实是 +35.9%，趋势分差 11.7 分（79.8 vs 91.5）。
 //
-// 为什么不用东财当主源：东财限流很凶，连接会直接挂起（返回空包），
-// 每只白等一次超时才退到别的源，58 只就慢得肉眼可见。
-// 新浪的不复权 K 线 + 它自己的复权因子，还原出来与腾讯 qfq 完全一致
-// （乐鑫 ytd +35.87% / 回撤 -6.61%，逐位对得上），却只要 0.17s。
+// 为什么不用东财当主源：东财行情域名限流很凶，连接会直接被 RST
+// （push2his 实测 0.15s 就断，http=000）。新浪的不复权 K 线 + 它自己的
+// 复权因子，还原出来与腾讯 qfq 完全一致（乐鑫 ytd +35.87% / 回撤 -6.61%，
+// 逐位对得上），却只要 0.17s。
 //
 // 320 根 × (开/高/低/收 4×4B + 年/月/日 3B) ≈ 6.0KB。
 // 打分只用 close；开高低是给 K 线页画蜡烛的，同一份响应里本来就有，
@@ -92,51 +94,6 @@ static inline int parseSinaKline(const String &body, KBars &out) {
             out.n++;
         }
         pos = c1 + 9;
-    }
-    return out.n;
-}
-
-// ---------------------------------------------------------- 解析：东财 ---
-// fields2 = f51..f56 → "日期,开,收,高,低,量"
-// "klines":["2026-09-01,88.00,86.67,89.10,87.20,410164",...]
-static inline int parseEmKline(const String &body, KBars &out) {
-    out.n = 0;
-    int k = body.indexOf("\"klines\":[");
-    if (k < 0) return 0;
-    int pos = k + 10;
-    const char *p = body.c_str();
-    while (out.n < KLINE_MAX) {
-        int q1 = body.indexOf('"', pos);
-        if (q1 < 0) break;
-        int q2 = body.indexOf('"', q1 + 1);
-        if (q2 < 0) break;
-
-        int c1 = body.indexOf(',', q1 + 1);          // 日期后
-        int c2 = (c1 < 0) ? -1 : body.indexOf(',', c1 + 1);   // 开盘后
-        int c3 = (c2 < 0) ? -1 : body.indexOf(',', c2 + 1);   // 收盘后
-        int c4 = (c3 < 0) ? -1 : body.indexOf(',', c3 + 1);   // 最高后
-        if (c4 < 0 || c4 > q2) break;
-
-        float ov = strtof(p + c1 + 1, nullptr);
-        float cv = strtof(p + c2 + 1, nullptr);
-        float hv = strtof(p + c3 + 1, nullptr);
-        float lv = strtof(p + c4 + 1, nullptr);
-        int yr = atoi(p + q1 + 1);
-        int mo = atoi(p + q1 + 6);
-        int dy = atoi(p + q1 + 9);
-
-        if (kbarOk(cv, yr)) {
-            int i = out.n;
-            out.open[i]  = ov > 0 ? ov : cv;
-            out.high[i]  = hv > 0 ? hv : cv;
-            out.low[i]   = lv > 0 ? lv : cv;
-            out.close[i] = cv;
-            out.year[i]  = (uint8_t)(yr - 2000);
-            out.mon[i]   = (uint8_t)(mo > 0 && mo <= 12 ? mo : 0);
-            out.day[i]   = (uint8_t)(dy > 0 && dy <= 31 ? dy : 0);
-            out.n++;
-        }
-        pos = q2 + 1;
     }
     return out.n;
 }
@@ -266,24 +223,15 @@ static inline bool sinaQfq(Http &http, const char *sym, KBars &out) {
     return true;
 }
 
-// 东财：fqt=1 直接给前复权，现在只做兜底
-static inline bool emKline(Http &http, const char *sym, KBars &out) {
-    String s(sym);
-    String code = s.substring(2);
-    String secid = s.startsWith("sh") ? (String("1.") + code) : (String("0.") + code);
-    String url = "http://push2his.eastmoney.com/api/qt/stock/kline/get?secid=";
-    url += secid;
-    url += "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
-           "&klt=101&fqt=1&end=20500101&lmt=320";
-    HttpResp r = http.get(url, "https://quote.eastmoney.com/", 6000);
-    return r.ok() && parseEmKline(r.body, out) >= 30;
-}
-
 // 主力路径只有一次请求：没除权的股票（绝大多数）到此为止。
 //
 // known：上一次存在盘里的因子表。跌停会让 needQfq 误报（-10% 看着也像除权），
 // 若每次都去拉因子，58 只里能有三四十只中招，每次刷新白跑 6~8 秒。
 // 有了这个缓存，误报的股票只是第一次多花 0.2 秒，之后 30 天都不用再问。
+//
+// 失败就返回 false，由上层退回旧缓存 —— 这里不再接东财 push2his 兜底：
+// 那台机器从本网络直接 RST（http=000 / curl 52），留着只会让每只失败的
+// 股票白等 6 秒超时，还拖慢整轮刷新。
 static inline bool fetchKline(Http &http, const char *sym, KBars &out,
                               const QfqSet *known = nullptr) {
     out.n = 0;
@@ -299,11 +247,11 @@ static inline bool fetchKline(Http &http, const char *sym, KBars &out,
         }
         if (!needQfq(out)) return true;          // 没除权，不复权 == 前复权
         if (sinaQfq(http, sym, out)) return true; // 有除权：一次 675B 的换算
-        // 因子没拿到，退回东财要现成的前复权
+        // 因子没拿到：这次的复权不准，但也比没有强，照用（分数会略偏）
+        return out.n >= 30;
     }
-    return emKline(http, sym, out);
+    return false;
 }
-
 // -------------------------------------------------------------- 指标 ---
 // 日期 → 连续天数（Howard Hinnant 的 days_from_civil，公历，无闰年分支）
 static inline long kdaysFromCivil(int y, int m, int d) {
