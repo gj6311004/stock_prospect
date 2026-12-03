@@ -590,12 +590,13 @@ static void drawPlanScreen(uint32_t day, bool session) {
     bool bHit = benchCached(day, session);
 
     // 五行账：左边类别，右边这一刷的抓/缓
-    int y = 58;
+    // 16px 字体配 19px 行距：紧一点能把五行 + 两行合计塞进 190px 的正文区
+    int y = 56;
     auto row = [&y, &buf](const char *label, const char *val, uint16_t col) {
-        lcd.fillRect(0, y, 320, 16, TFT_BLACK);
-        text(6, y, label, C_DIM, TFT_BLACK);
-        textR(314, y, val, col, TFT_BLACK);
-        y += 17;
+        lcd.fillRect(0, y, 320, 19, TFT_BLACK);
+        text(6, y + 1, label, C_DIM, TFT_BLACK);
+        textR(314, y + 1, val, col, TFT_BLACK);
+        y += 19;
     };
 
     snprintf(buf, sizeof(buf), "%d 次 永不缓存", snapReq);
