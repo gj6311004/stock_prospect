@@ -590,13 +590,14 @@ static void drawPlanScreen(uint32_t day, bool session) {
     bool bHit = benchCached(day, session);
 
     // 五行账：左边类别，右边这一刷的抓/缓
-    // 16px 字体配 19px 行距：紧一点能把五行 + 两行合计塞进 190px 的正文区
+    // 16px 字体配 18px 行距：五行 + 合计 + 全量 + 上次实测 + 一行提示，
+    // 从 y=56 排到 y=204，正好顶住页脚 FOOT_Y=220
     int y = 56;
     auto row = [&y, &buf](const char *label, const char *val, uint16_t col) {
-        lcd.fillRect(0, y, 320, 19, TFT_BLACK);
+        lcd.fillRect(0, y, 320, 18, TFT_BLACK);
         text(6, y + 1, label, C_DIM, TFT_BLACK);
         textR(314, y + 1, val, col, TFT_BLACK);
-        y += 19;
+        y += 18;
     };
 
     snprintf(buf, sizeof(buf), "%d 次 永不缓存", snapReq);
@@ -619,8 +620,8 @@ static void drawPlanScreen(uint32_t day, bool session) {
         row("前复权因子", buf, C_DIM);
     }
 
-    lcd.fillRect(0, y + 2, 320, 1, lcd.color565(38, 42, 50));
-    y += 7;
+    lcd.fillRect(0, y + 1, 320, 1, lcd.color565(38, 42, 50));
+    y += 5;
 
     // 合计：上面那五行加起来，就是这一刷的真实代价
     int  reqSoft = snapReq + (bHit ? 0 : 1) + c.klineNet + c.finNet * 3;
@@ -637,8 +638,24 @@ static void drawPlanScreen(uint32_t day, bool session) {
     snprintf(buf, sizeof(buf), "全量 %d 次，约 %ld 秒（按住K0）",
              reqHard, (msHard + 999) / 1000);
     text(6, y, buf, C_DIM, TFT_BLACK);
-    y += 20;
+    y += 18;
 
+    // 上一次真抓了多少：预估可以糊弄，这一行不会。
+    // costMs / 各计数器都是上一轮 refreshAll 留下的，此时还没被本次覆盖
+    // （refreshAll 在调用本函数之后才清零），所以读到的正是"上次"。
+    lcd.fillRect(0, y, 320, 16, TFT_BLACK);
+    if (costMs == 0) {
+        text(6, y, "上次：开机后还没刷过", C_DIM, TFT_BLACK);
+    } else {
+        int reqReal = snapReqN + netBenchN + netKlineN + netFinN * 3;
+        snprintf(buf, sizeof(buf), "上次 %d 次 %.1f 秒",
+                 reqReal, costMs / 1000.0f);
+        text(6, y, buf, C_DIM, TFT_BLACK);
+        if (staleN > 0) textR(314, y, "含过期", C_WARN, TFT_BLACK);
+    }
+    y += 17;
+
+    // 最后一行顶到页脚为止：FOOT_Y=220，16px 字体正好 204..220
     text(6, y, "抓取中按键无效，抓完回排名表", C_DIM, TFT_BLACK);
 }
 
@@ -647,11 +664,11 @@ static void refreshAll(bool force = false) {
     gForce = force;
     gDayKey = todayKey();
     gSession = inTradingSession();
-    cacheFinN = cacheKlineN = staleN = 0;
-    netKlineN = netFinN = netBenchN = snapReqN = 0;
 
     // 网页上把股票删光了也别崩：下面到处是 / WATCH_N
     if (WATCH_N <= 0) {
+        cacheFinN = cacheKlineN = staleN = 0;
+        netKlineN = netFinN = netBenchN = snapReqN = 0;
         clearBody();
         drawTitle();
         drawFooter();
@@ -667,8 +684,13 @@ static void refreshAll(bool force = false) {
     for (int i = 0; i < WATCH_N; i++) order[i] = i;
 
     clearBody();
-    // 先摊账再动手：这一刷抓什么、缓什么、大概几秒，屏幕上看完再等
+    // 先摊账再动手：这一刷抓什么、缓什么、大概几秒，屏幕上看完再等。
+    // 注意顺序：这一行必须排在计数器清零之前 —— 账里那行"上次 N 次 X 秒"
+    // 读的就是上一轮留下的计数器。
     drawPlanScreen(gDayKey, gSession);
+
+    cacheFinN = cacheKlineN = staleN = 0;
+    netKlineN = netFinN = netBenchN = snapReqN = 0;
     drawProgress(0, gDayKey ? "load" : "net");
 
     // ---- 基准指数 ----
