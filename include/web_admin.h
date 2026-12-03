@@ -33,13 +33,17 @@ public:
     // 添加：入参是用户输入（"600893" / "sh600893"），返回 0=成功
     typedef int (*AddFn)(const char *input, char *msg, int msgLen);
     typedef bool (*DelFn)(const char *sym);
+    // 抓取计划：直接把一整段 <div class='plan'>…</div> 追加进缓冲。
+    // 内容由固件侧算（要读缓存头判断新鲜度），这里只负责拼进页面。
+    typedef void (*PlanFn)(String &out);
 
-    void begin(CountFn c, RowFn r, MetaFn m, AddFn a, DelFn d) {
+    void begin(CountFn c, RowFn r, MetaFn m, AddFn a, DelFn d, PlanFn p = nullptr) {
         _count = c;
         _row = r;
         _meta = m;
         _add = a;
         _del = d;
+        _plan = p;
 
         _srv.on("/", [this]() { handleRoot(); });
         _srv.on("/data.csv", [this]() { handleCsv(); });
@@ -61,6 +65,7 @@ private:
     MetaFn _meta = nullptr;
     AddFn _add = nullptr;
     DelFn _del = nullptr;
+    PlanFn _plan = nullptr;
     String _buf;
 
     static void escape(String &s) {
@@ -175,6 +180,19 @@ private:
                ".sc{font-weight:700}"
                "footer{padding:12px 14px 28px;color:#6b7280;font-size:11.5px;line-height:1.7}"
                "footer a{color:#6da8e8;text-decoration:none}"
+               ".plan{margin:0 14px 10px;padding:9px 10px;background:#111823;"
+               "border:1px solid #232c3a;border-radius:8px}"
+               ".ph{font-size:12.5px;color:#dfe3e8;font-weight:600;margin-bottom:2px;line-height:1.7}"
+               ".pv{color:#6da8e8;font-weight:700}"
+               ".pw{color:#e8b03f}"
+               "table.pt{width:100%;border-collapse:collapse;font-size:11.5px;margin-top:6px}"
+               "table.pt td{padding:3px 4px;border-bottom:1px solid #1a1f27;"
+               "color:#98a0ab;text-align:left;white-space:normal}"
+               "table.pt td.n{color:#dfe3e8;text-align:right;white-space:nowrap;"
+               "font-variant-numeric:tabular-nums}"
+               "table.pt td.s{color:#7c8491;font-size:11px}"
+               "table.pt span.s{color:#6b7280;font-size:10.5px}"
+               ".pn{font-size:11px;color:#6b7280;margin-top:7px;line-height:1.65}"
                "</style></head><body><header><h1>股票前景 · 六维打分</h1><div class='sub'>");
 
         if (_meta) {
@@ -187,7 +205,19 @@ private:
                " inputmode='numeric' autocomplete='off'>"
                "<button type='submit'>添加</button></form>"
                "<div class='tip'>加/删直接写进闪存，重启不丢；名称里的 × 就是删除。</div>"
-               "</header><table><thead><tr>"
+               "</header>");
+
+        // 抓取计划：这一刷会重抓什么、会命中什么缓存，全在这里说清
+        // 先把已有缓冲推出去，再拼这 1~2KB，避免 _buf 在半满状态下反复扩容
+        if (_plan) {
+            flush();
+            _buf += "<div class='plan'>";
+            _plan(_buf);
+            _buf += "</div>";
+            flush();          // 这段比 1400 的阈值大，单独推一次
+        }
+
+        append("<table><thead><tr>"
                "<th class='l'>#</th><th class='l'>名称</th><th>综合</th>"
                "<th>成长</th><th>盈利</th><th>质量</th><th>估值</th>"
                "<th>趋势</th><th>赛道</th><th>涨跌</th><th>现价</th>"

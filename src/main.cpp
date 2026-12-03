@@ -95,6 +95,10 @@ static bool     gForce = false;       // 忽略缓存
 static int      cacheFinN = 0;        // 财务命中当天缓存
 static int      cacheKlineN = 0;      // K 线命中当天缓存
 static int      staleN = 0;           // 用了过期缓存（前一天的）
+static int      netKlineN = 0;        // K 线走了网络
+static int      netFinN = 0;          // 财务走了网络（每只 3 次请求）
+static int      netBenchN = 0;        // 基准指数走了网络
+static int      snapReqN = 0;         // 快照实际发出的请求数
 
 static StockFin sFin;                 // 复用，避免每只都在栈上开 900 字节
 static FinFacts tmpFacts;             // 抓取中转，不完整时不落盘
@@ -405,6 +409,7 @@ static void klineShiftRange(int dir) {
 // 有些网关/中间设备会直接掐掉超长 GET。60 只 ≈ 565 字节，稳妥。
 static void fetchSnapshot(float *peArr, float *pbArr) {
     const int BATCH = 60;
+    snapReqN = 0;
     for (int base = 0; base < WATCH_N; base += BATCH) {
         int end = base + BATCH;
         if (end > WATCH_N) end = WATCH_N;
@@ -414,6 +419,7 @@ static void fetchSnapshot(float *peArr, float *pbArr) {
             if (i > base) url += ",";
             url += WATCH[i];
         }
+        snapReqN++;
         HttpResp r = http.get(url, "https://gu.qq.com/", 15000);
         if (!r.ok()) continue;
 
@@ -512,6 +518,7 @@ static void refreshAll(bool force = false) {
     gDayKey = todayKey();
     gSession = inTradingSession();
     cacheFinN = cacheKlineN = staleN = 0;
+    netKlineN = netFinN = netBenchN = snapReqN = 0;
 
     // 网页上把股票删光了也别崩：下面到处是 / WATCH_N
     if (WATCH_N <= 0) {
@@ -540,6 +547,7 @@ static void refreshAll(bool force = false) {
         if (src == SRC_FAIL) {
             Serial.println("[bench] fail");
         } else {
+            if (src == SRC_NET) netBenchN = 1;
             KStats st;
             computeStats(b, st);
             benchRet = st.ret60;
@@ -576,6 +584,7 @@ static void refreshAll(bool force = false) {
         static KBars b;
         int ksrc = getKline(WATCH[i], b);
         if (ksrc == SRC_CACHE) cacheKlineN++;
+        if (ksrc == SRC_NET) netKlineN++;
         if (ksrc == SRC_STALE) staleN++;
         if (ksrc == SRC_FAIL) {
             drawProgress(i + 1, "kline");
@@ -594,6 +603,7 @@ static void refreshAll(bool force = false) {
         // 财务三接口（有缓存则 0 次请求）
         int fsrc = getFacts(WATCH[i] + 2, marketOf(WATCH[i]), sFin.f);
         if (fsrc == SRC_CACHE) cacheFinN++;
+        if (fsrc == SRC_NET) netFinN++;
         if (fsrc == SRC_STALE) staleN++;
 
         factsToMetrics(sFin.f, peArr[i], pbArr[i], sFin.m);
@@ -915,6 +925,216 @@ static void webRow(int i, WebRow &o) {
     o.dim[5] = res[k].dim.theme;
 }
 
+// --------------------------------------------------- 网页：抓取计划 ---
+// 手动刷新的机器，最需要说清的就是"这一刷到底会干多少活"：
+// 哪些数据一定会重抓、哪些会命中缓存、预计多少次请求、大概几秒。
+// 全部现算 —— K 线/财务的命中情况读文件头判断，只读 12 字节，不整份加载。
+
+struct PlanCount {
+    int klineNet = 0, klineCache = 0;
+    int finNet = 0, finCache = 0;
+    int facOk = 0, facOld = 0;      // 因子表有效 / 已超 30 天
+};
+
+// 各环节实测均值（ms）。快照一条 URL 覆盖 60 只（约 0.4s）；
+// 日 K 一只一次（实测 0.17s）；财务一只三次（东财慢，单次约 0.5s）。
+// 这几个数是用来给量级的，跟真实耗时差个一两秒不重要 —— 界面写"约"。
+#define MS_SNAP   400
+#define MS_KLINE  170
+#define MS_FIN    500
+
+static void planCount(PlanCount &o, uint32_t day, bool session) {
+    o = PlanCount();
+    for (int i = 0; i < WATCH_N; i++) {
+        uint32_t kd = 0, fd = 0;
+        bool hasK = cachePeekKline(WATCH[i], kd, fd);
+        if (hasK && day && kd == day && !session) o.klineCache++;
+        else o.klineNet++;
+        if (fd > 0) { if (qfqStale(fd)) o.facOld++; else o.facOk++; }
+
+        uint32_t dayF = 0;
+        bool hasF = cachePeekFin(WATCH[i] + 2, dayF);
+        if (hasF && day && dayF == day) o.finCache++;
+        else o.finNet++;
+    }
+}
+
+// 追加进 out：一段 <div class='plan'> 的内部 HTML
+//
+// 每次打开网页都去翻 2×WATCH_N 个文件头太贵（200 只就是 400 次 open），
+// 而输入只有五个量：日期、时段、池子大小、上次耗时、有没有在刷。
+// 把它们拼成一个 stamp，不变就直接复用上次生成的 HTML。
+static String   gPlanHtml;
+static uint32_t gPlanStamp = 0;
+static bool     gPlanValid = false;
+
+static uint32_t planStampOf(uint32_t day, bool session) {
+    uint32_t h = 2166136261u;                       // FNV-1a，够散就行
+    auto mix = [&h](uint32_t v) {
+        h ^= v;
+        h *= 16777619u;
+    };
+    mix(day);
+    mix(session ? 1u : 0u);
+    mix((uint32_t)WATCH_N);
+    mix((uint32_t)costMs);
+    mix((uint32_t)netKlineN);
+    mix((uint32_t)cacheKlineN);
+    mix((uint32_t)netFinN);
+    mix((uint32_t)cacheFinN);
+    mix((uint32_t)netBenchN);
+    mix((uint32_t)staleN);
+    return h;
+}
+
+static void webPlan(String &out) {
+    out += "<div class='ph'>本次刷新会抓什么</div>";
+
+    if (WATCH_N <= 0) {
+        out += "<div class='pn'>标的是空的，先在下面加一只。</div>";
+        return;
+    }
+
+    // 正在刷新时不数文件：Flash 正被写入，再叠 108 次读会把这一刷拖更慢。
+    // 直接报"进行中"，进度看屏幕上的进度条。
+    if (gBusy) {
+        static char b[220];
+        snprintf(b, sizeof(b),
+                 "<div class='pn'><span class='pv'>正在刷新中…</span> "
+                 "共 %d 只，屏幕上有进度条。这一页只读内存，不会打断抓取。</div>",
+                 WATCH_N);
+        out += b;
+        return;
+    }
+
+    // 这里必须现算，不能沿用 gDayKey/gSession：
+    // 那两个是"上一次 refreshAll 开头"取的，机器放一夜不刷就会是昨天。
+    // 页面要说的是"现在按 K0 会发生什么"，按 K0 时 refreshAll 也会重新取一次。
+    // 两者用同一套判据（cache.h 的 todayKey / inTradingSession），所以对得上。
+    uint32_t day = todayKey();
+    bool session = inTradingSession();
+
+    uint32_t stamp = planStampOf(day, session);
+    if (gPlanValid && stamp == gPlanStamp) {
+        out += gPlanHtml;            // 复用上次生成的那段
+        return;
+    }
+
+    String &html = gPlanHtml;
+    html = "";
+    html.reserve(1600);
+
+    PlanCount c;
+    planCount(c, day, session);
+
+    int snapReq = (WATCH_N + 59) / 60;
+    long msEst = (long)snapReq * MS_SNAP + (long)c.klineNet * MS_KLINE
+               + (long)c.finNet * 3 * MS_FIN;
+
+    // ---- 环境一行：这天的判据 ----
+    const char *mode;
+    bool modeWarn = false;
+    if (!day) {
+        mode = "时间未同步 · 缓存全部失效，按全量跑";
+        modeWarn = true;
+    } else if (session) {
+        mode = "交易时段 · K 线强制重抓（当日那根还在变）";
+        modeWarn = true;
+    } else {
+        mode = "非交易时段 · 当天缓存全部可用";
+    }
+    html += modeWarn ? "<div class='pn'><span class='pw'>"
+                     : "<div class='pn'><span>";
+    html += mode;
+    html += "</span></div>";
+
+    // 512B 别放栈上：这段跑在 WebServer 回调里，和 loop 任务共用一个栈
+    static char line[512];
+
+    // ---- 逐类数据 ----
+    html += "<table class='pt'>";
+
+    // 快照
+    snprintf(line, sizeof(line),
+             "<tr><td>行情快照<br><span class='s'>涨跌 / 现价 / PE / PB</span></td>"
+             "<td class='n'>重抓 %d 次</td><td class='s'>永不缓存</td></tr>", snapReq);
+    html += line;
+
+    // 日 K
+    snprintf(line, sizeof(line),
+             "<tr><td>日 K 线 320 根<br><span class='s'>新浪，不复权</span></td>"
+             "<td class='n'>抓 %d · 缓存 %d</td><td class='s'>按天%s</td></tr>",
+             c.klineNet, c.klineCache, session ? " · 时段内失效" : "");
+    html += line;
+
+    // 财务
+    snprintf(line, sizeof(line),
+             "<tr><td>财务三接口<br><span class='s'>F10 + 一致预期 + 估值</span></td>"
+             "<td class='n'>抓 %d · 缓存 %d</td><td class='s'>按天</td></tr>",
+             c.finNet, c.finCache);
+    html += line;
+
+    // 基准
+    uint32_t bkd = 0, bfd = 0;
+    bool bHit = cachePeekKline("sh000300", bkd, bfd) && day && bkd == day && !session;
+    snprintf(line, sizeof(line),
+             "<tr><td>沪深300 基准<br><span class='s'>只取 ret60 算相对强弱</span></td>"
+             "<td class='n'>%s</td><td class='s'>同上</td></tr>",
+             bHit ? "缓存命中" : "抓 1 次");
+    html += line;
+
+    if (c.facOld > 0) {
+        snprintf(line, sizeof(line),
+                 "<tr><td>前复权因子<br><span class='s'>检出除权才补</span></td>"
+                 "<td class='n'>有效 %d 只</td>"
+                 "<td class='s'><span class='pw'>%d 只超 30 天</span></td></tr>",
+                 c.facOk, c.facOld);
+    } else {
+        snprintf(line, sizeof(line),
+                 "<tr><td>前复权因子<br><span class='s'>检出除权才补</span></td>"
+                 "<td class='n'>有效 %d 只</td>"
+                 "<td class='s'>30 天内</td></tr>", c.facOk);
+    }
+    html += line;
+
+    html += "</table>";
+
+    // ---- 合计 ----
+    int  reqSoft = snapReq + (bHit ? 0 : 1) + c.klineNet + c.finNet * 3;
+    int  reqHard = snapReq + 1 + WATCH_N + WATCH_N * 3;
+    long msHard  = (long)snapReq * MS_SNAP + (long)WATCH_N * MS_KLINE
+                 + (long)WATCH_N * 3 * MS_FIN;
+    snprintf(line, sizeof(line),
+             "<div class='pn'>K0 短按（走缓存）：<span class='pv'>%d 次 / 约 %ld 秒</span>"
+             "　·　按住 1 秒（全量）：%d 次 / 约 %ld 秒%s</div>",
+             reqSoft, (msEst + 999) / 1000,
+             reqHard, (msHard + 999) / 1000,
+             c.facOld > 0 ? "，另需补因子表" : "");
+    html += line;
+
+    // ---- 上一次实际 ----
+    if (costMs == 0) {
+        html += "<div class='pn'>上次刷新：开机后还没刷过</div>";
+    } else {
+        int reqReal = snapReqN + netBenchN + netKlineN + netFinN * 3;
+        snprintf(line, sizeof(line),
+                 "<div class='pn'>上次刷新：%d 次请求 / 耗时 %.1f 秒"
+                 " · K 线抓 %d 缓 %d · 财务抓 %d 缓 %d%s</div>",
+                 reqReal, costMs / 1000.0f,
+                 netKlineN, cacheKlineN, netFinN, cacheFinN,
+                 staleN > 0 ? " · 含过期" : "");
+        html += line;
+    }
+
+    html += "<div class='pn' style='margin-top:5px'>刷新只有两个入口："
+            "K0 短按（走缓存）/ 按住 1 秒（绕过缓存全量重抓）。"
+            "没有定时器，放着不动数据不会变。</div>";
+
+    gPlanStamp = stamp;
+    gPlanValid = true;
+    out += html;
+}
+
 static char gMeta[160];
 
 static const char *webMeta() {
@@ -1004,7 +1224,7 @@ void setup() {
     text(8, 92, msg, mcol, TFT_BLACK);
 
     // 板载网页：手机同一 WiFi 下打开 IP 就能看全表、下 CSV、加删股票
-    web.begin(webCount, webRow, webMeta, webAddStock, webDelStock);
+    web.begin(webCount, webRow, webMeta, webAddStock, webDelStock, webPlan);
     snprintf(buf, sizeof(buf), "网页 http://%s", WiFi.localIP().toString().c_str());
     text(8, 114, buf, C_DIM, TFT_BLACK);
 

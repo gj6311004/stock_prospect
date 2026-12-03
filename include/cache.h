@@ -21,6 +21,7 @@
 // ============================================================
 #include <Arduino.h>
 #include <LittleFS.h>
+#include <stddef.h>
 #include <time.h>
 
 #include "em_fin.h"
@@ -124,7 +125,6 @@ static inline void cacheDrop(const char *code, const char *sym) {
     LittleFS.remove(klinePath(sym));
 }
 
-// 读出记录；dayKey 一并返回，由调用方判断是否当天
 static inline bool cacheReadFin(const char *code, FinFacts &out, uint32_t &dayKey) {
     if (!gFsOk) return false;
     File f = LittleFS.open(finPath(code), "r");
@@ -187,6 +187,46 @@ struct KFile {
     uint8_t   _pad[3];
     QfqFac    fac[QFQ_KEEP];
 };
+
+// ------------------------------------------------- 只读文件头判新鲜度 ---
+// 网页要显示"下次刷新会不会命中缓存"，只需知道 dayKey。
+// 完整读一份 K 线是 6.1KB × 54 = 330KB，只为看一个日期太浪费；
+// 这里只读 12 字节头（因子日再 seek 一次读 4 字节）。
+
+static inline bool cachePeekFin(const char *code, uint32_t &dayKey) {
+    dayKey = 0;
+    if (!gFsOk) return false;
+    File f = LittleFS.open(finPath(code), "r");
+    if (!f) return false;
+    CacheHead h;
+    bool ok = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) &&
+              h.magic == CACHE_MAGIC && h.ver == CACHE_VER;
+    f.close();
+    if (ok) dayKey = h.dayKey;
+    return ok;
+}
+
+static inline bool cachePeekKline(const char *sym, uint32_t &dayKey,
+                                  uint32_t &facDay) {
+    dayKey = 0;
+    facDay = 0;
+    if (!gFsOk) return false;
+    File f = LittleFS.open(klinePath(sym), "r");
+    if (!f) return false;
+    CacheHead h;
+    bool ok = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) &&
+              h.magic == CACHE_MAGIC && h.ver == KLINE_VER;
+    if (ok) {
+        dayKey = h.dayKey;
+        // 因子日埋在 KFile 中段，用 offsetof 取，别手算（结构体有对齐）
+        if (f.seek(offsetof(KFile, facDay))) {
+            uint32_t fd = 0;
+            if (f.read((uint8_t *)&fd, sizeof(fd)) == sizeof(fd)) facDay = fd;
+        }
+    }
+    f.close();
+    return ok;
+}
 
 static inline bool cacheReadKline(const char *sym, KBars &out, uint32_t &dayKey,
                                   QfqSet *qfq = nullptr) {
