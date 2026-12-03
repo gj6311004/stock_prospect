@@ -936,12 +936,14 @@ struct PlanCount {
     int facOk = 0, facOld = 0;      // 因子表有效 / 已超 30 天
 };
 
-// 各环节实测均值（ms）。快照一条 URL 覆盖 60 只（约 0.4s）；
-// 日 K 一只一次（实测 0.17s）；财务一只三次（东财慢，单次约 0.5s）。
-// 这几个数是用来给量级的，跟真实耗时差个一两秒不重要 —— 界面写"约"。
-#define MS_SNAP   400
-#define MS_KLINE  170
-#define MS_FIN    500
+// 各环节实测均值（ms）。快照一条 URL 覆盖 60 只（约 0.45s）；
+// 日 K 一只一次（实测 0.26s）；财务一只三次（东财慢，单次约 0.55s）。
+// 按这组数算：交易时段短刷 = 0.45 + 54×0.26 ≈ 15 秒，跟实测 14.9 秒对得上；
+// 全量 = 0.45 + 0.26 + 54×0.26 + 162×0.55 ≈ 104 秒，跟"约 2 分钟"对得上。
+// 界面写"约"，差一两秒无所谓，但别系统性偏低 —— 说 10 秒实际 15 秒会挨骂。
+#define MS_SNAP   450
+#define MS_KLINE  260
+#define MS_FIN    550
 
 static void planCount(PlanCount &o, uint32_t day, bool session) {
     o = PlanCount();

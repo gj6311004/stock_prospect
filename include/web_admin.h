@@ -189,7 +189,7 @@ private:
                "table.pt td{padding:3px 4px;border-bottom:1px solid #1a1f27;"
                "color:#98a0ab;text-align:left;white-space:normal}"
                "table.pt td.n{color:#dfe3e8;text-align:right;white-space:nowrap;"
-               "font-variant-numeric:tabular-nums}"
+               "padding-right:9px;font-variant-numeric:tabular-nums}"
                "table.pt td.s{color:#7c8491;font-size:11px}"
                "table.pt span.s{color:#6b7280;font-size:10.5px}"
                ".pn{font-size:11px;color:#6b7280;margin-top:7px;line-height:1.65}"
