@@ -512,6 +512,135 @@ static void sortByScore() {
     });
 }
 
+// --------------------------------------------------- 刷新账单（预算） ---
+// 手动刷新的机器，按下去之后最想知道的就是"这一下到底要抓多少东西"。
+// 屏幕和网页共用这一份现算结果：哪些数据一定会重抓、哪些命中缓存、
+// 合计多少次请求、大概几秒。
+//
+// 命中与否只读缓存文件头（12 字节），不整份加载。
+
+struct PlanCount {
+    int klineNet = 0, klineCache = 0;
+    int finNet = 0, finCache = 0;
+    int facOk = 0, facOld = 0;      // 因子表有效 / 已超 30 天
+};
+
+// 各环节实测均值（ms）。快照一条 URL 覆盖 60 只（约 0.45s）；
+// 日 K 一只一次（实测 0.26s）；财务一只三次（东财慢，单次约 0.55s）。
+// 按这组数算：交易时段短刷 = 0.45 + 54×0.26 ≈ 15 秒，跟实测 14.9 秒对得上；
+// 全量 = 0.45 + 0.26 + 54×0.26 + 162×0.55 ≈ 104 秒，跟"约 2 分钟"对得上。
+// 界面写"约"，差一两秒无所谓，但别系统性偏低 —— 说 10 秒实际 15 秒会挨骂。
+#define MS_SNAP   450
+#define MS_KLINE  260
+#define MS_FIN    550
+
+static void planCount(PlanCount &o, uint32_t day, bool session) {
+    o = PlanCount();
+    for (int i = 0; i < WATCH_N; i++) {
+        uint32_t kd = 0, fd = 0;
+        bool hasK = cachePeekKline(WATCH[i], kd, fd);
+        if (hasK && day && kd == day && !session) o.klineCache++;
+        else o.klineNet++;
+        if (fd > 0) { if (qfqStale(fd)) o.facOld++; else o.facOk++; }
+
+        uint32_t dayF = 0;
+        bool hasF = cachePeekFin(WATCH[i] + 2, dayF);
+        if (hasF && day && dayF == day) o.finCache++;
+        else o.finNet++;
+    }
+}
+
+// 沪深300 基准跟日 K 走同一套缓存判据
+static bool benchCached(uint32_t day, bool session) {
+    uint32_t kd = 0, fd = 0;
+    return cachePeekKline("sh000300", kd, fd) && day && kd == day && !session;
+}
+
+// ------------------------------------------------- 屏幕：本次刷新抓什么 ---
+// 按 K0 之后先把账摊在屏幕上，再开始抓。抓取期间只有页脚的进度条在动，
+// 这张账一直留着，抓完才换成排名表 —— 所以"这一下干了多少活"是看得见的，
+// 不用等结束从总耗时去猜。
+static void drawPlanScreen(uint32_t day, bool session) {
+    lcd.fillRect(0, 0, 320, HEAD_Y, C_BAR);
+    text(8, 7, "本次刷新", TFT_WHITE, C_BAR);
+    drawClock(C_DIM, C_BAR);
+
+    char buf[64];
+
+    // 判据行：先说清楚这一刷为什么快 / 为什么慢
+    const char *mode;
+    uint16_t mcol = C_DIM;
+    if (!day) {
+        mode = "时间未同步，按全量跑";
+        mcol = C_WARN;
+    } else if (session) {
+        mode = "交易时段，K线必重抓";
+        mcol = C_WARN;
+    } else {
+        mode = "非交易时段，走当天缓存";
+    }
+    lcd.fillRect(0, 30, 320, 20, TFT_BLACK);
+    text(6, 32, mode, mcol, TFT_BLACK);
+
+    lcd.fillRect(0, 52, 320, 1, lcd.color565(38, 42, 50));
+
+    PlanCount c;
+    planCount(c, day, session);
+    int snapReq = (WATCH_N + 59) / 60;
+    bool bHit = benchCached(day, session);
+
+    // 五行账：左边类别，右边这一刷的抓/缓
+    int y = 58;
+    auto row = [&y, &buf](const char *label, const char *val, uint16_t col) {
+        lcd.fillRect(0, y, 320, 16, TFT_BLACK);
+        text(6, y, label, C_DIM, TFT_BLACK);
+        textR(314, y, val, col, TFT_BLACK);
+        y += 17;
+    };
+
+    snprintf(buf, sizeof(buf), "%d 次 永不缓存", snapReq);
+    row("行情快照", buf, C_FLAT);
+
+    snprintf(buf, sizeof(buf), "抓 %d 缓 %d", c.klineNet, c.klineCache);
+    row("日K 320根", buf, c.klineNet > 0 ? TFT_WHITE : C_DIM);
+
+    snprintf(buf, sizeof(buf), "抓 %d 缓 %d", c.finNet, c.finCache);
+    row("财务三接口", buf, c.finNet > 0 ? TFT_WHITE : C_DIM);
+
+    row("沪深300 基准", bHit ? "缓存命中" : "抓 1 次",
+        bHit ? C_DIM : TFT_WHITE);
+
+    if (c.facOld > 0) {
+        snprintf(buf, sizeof(buf), "有效 %d 过期 %d", c.facOk, c.facOld);
+        row("前复权因子", buf, C_WARN);
+    } else {
+        snprintf(buf, sizeof(buf), "有效 %d 只", c.facOk);
+        row("前复权因子", buf, C_DIM);
+    }
+
+    lcd.fillRect(0, y + 2, 320, 1, lcd.color565(38, 42, 50));
+    y += 7;
+
+    // 合计：上面那五行加起来，就是这一刷的真实代价
+    int  reqSoft = snapReq + (bHit ? 0 : 1) + c.klineNet + c.finNet * 3;
+    long msSoft  = (long)snapReq * MS_SNAP + (long)c.klineNet * MS_KLINE
+                 + (long)c.finNet * 3 * MS_FIN;
+    snprintf(buf, sizeof(buf), "合计 %d 次，约 %ld 秒", reqSoft, (msSoft + 999) / 1000);
+    text(6, y, buf, C_WARN, TFT_BLACK);
+    y += 18;
+
+    // 对照：按住 K0 会绕开全部缓存，这一档是上限
+    int  reqHard = snapReq + 1 + WATCH_N + WATCH_N * 3;
+    long msHard  = (long)snapReq * MS_SNAP + (long)WATCH_N * MS_KLINE
+                 + (long)WATCH_N * 3 * MS_FIN;
+    snprintf(buf, sizeof(buf), "全量 %d 次，约 %ld 秒（按住K0）",
+             reqHard, (msHard + 999) / 1000);
+    text(6, y, buf, C_DIM, TFT_BLACK);
+    y += 20;
+
+    text(6, y, "抓取中按键无效，抓完回排名表", C_DIM, TFT_BLACK);
+}
+
 static void refreshAll(bool force = false) {
     uint32_t t0 = millis();
     gForce = force;
@@ -537,6 +666,8 @@ static void refreshAll(bool force = false) {
     for (int i = 0; i < WATCH_N; i++) order[i] = i;
 
     clearBody();
+    // 先摊账再动手：这一刷抓什么、缓什么、大概几秒，屏幕上看完再等
+    drawPlanScreen(gDayKey, gSession);
     drawProgress(0, gDayKey ? "load" : "net");
 
     // ---- 基准指数 ----
@@ -928,39 +1059,8 @@ static void webRow(int i, WebRow &o) {
 // --------------------------------------------------- 网页：抓取计划 ---
 // 手动刷新的机器，最需要说清的就是"这一刷到底会干多少活"：
 // 哪些数据一定会重抓、哪些会命中缓存、预计多少次请求、大概几秒。
-// 全部现算 —— K 线/财务的命中情况读文件头判断，只读 12 字节，不整份加载。
-
-struct PlanCount {
-    int klineNet = 0, klineCache = 0;
-    int finNet = 0, finCache = 0;
-    int facOk = 0, facOld = 0;      // 因子表有效 / 已超 30 天
-};
-
-// 各环节实测均值（ms）。快照一条 URL 覆盖 60 只（约 0.45s）；
-// 日 K 一只一次（实测 0.26s）；财务一只三次（东财慢，单次约 0.55s）。
-// 按这组数算：交易时段短刷 = 0.45 + 54×0.26 ≈ 15 秒，跟实测 14.9 秒对得上；
-// 全量 = 0.45 + 0.26 + 54×0.26 + 162×0.55 ≈ 104 秒，跟"约 2 分钟"对得上。
-// 界面写"约"，差一两秒无所谓，但别系统性偏低 —— 说 10 秒实际 15 秒会挨骂。
-#define MS_SNAP   450
-#define MS_KLINE  260
-#define MS_FIN    550
-
-static void planCount(PlanCount &o, uint32_t day, bool session) {
-    o = PlanCount();
-    for (int i = 0; i < WATCH_N; i++) {
-        uint32_t kd = 0, fd = 0;
-        bool hasK = cachePeekKline(WATCH[i], kd, fd);
-        if (hasK && day && kd == day && !session) o.klineCache++;
-        else o.klineNet++;
-        if (fd > 0) { if (qfqStale(fd)) o.facOld++; else o.facOk++; }
-
-        uint32_t dayF = 0;
-        bool hasF = cachePeekFin(WATCH[i] + 2, dayF);
-        if (hasF && day && dayF == day) o.finCache++;
-        else o.finNet++;
-    }
-}
-
+// 全部现算 —— 复用屏幕那份 planCount（同一套判据，屏幕和网页不会互相矛盾）。
+//
 // 追加进 out：一段 <div class='plan'> 的内部 HTML
 //
 // 每次打开网页都去翻 2×WATCH_N 个文件头太贵（200 只就是 400 次 open），
@@ -1085,8 +1185,7 @@ static void webPlan(String &out) {
     html += line;
 
     // 基准
-    uint32_t bkd = 0, bfd = 0;
-    bool bHit = cachePeekKline("sh000300", bkd, bfd) && day && bkd == day && !session;
+    bool bHit = benchCached(day, session);
     snprintf(line, sizeof(line),
              "<tr><td>沪深300 基准<br><span class='s'>只取 ret60 算相对强弱</span></td>"
              "<td class='n'>%s</td><td class='s'>同上</td></tr>",
