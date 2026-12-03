@@ -962,7 +962,7 @@ static void planCount(PlanCount &o, uint32_t day, bool session) {
 // 追加进 out：一段 <div class='plan'> 的内部 HTML
 //
 // 每次打开网页都去翻 2×WATCH_N 个文件头太贵（200 只就是 400 次 open），
-// 而输入只有五个量：日期、时段、池子大小、上次耗时、有没有在刷。
+// 而影响结果的只有这几个量：日期、时段、池子内容、上次耗时、上次抓/缓计数。
 // 把它们拼成一个 stamp，不变就直接复用上次生成的 HTML。
 static String   gPlanHtml;
 static uint32_t gPlanStamp = 0;
@@ -977,6 +977,14 @@ static uint32_t planStampOf(uint32_t day, bool session) {
     mix(day);
     mix(session ? 1u : 0u);
     mix((uint32_t)WATCH_N);
+
+    // 只混池子大小不够：删一只再加一只，大小没变但缓存命中情况全变了
+    // （删掉的那只有缓存、新加的那只没有）。把代码串本身也混进去。
+    for (int i = 0; i < WATCH_N; i++) {
+        for (const char *p = WATCH[i]; *p; p++) mix((uint32_t)(uint8_t)*p);
+        mix(0x2Cu);                       // 分隔符，避免 "ab"+"c" 和 "a"+"bc" 撞
+    }
+
     mix((uint32_t)costMs);
     mix((uint32_t)netKlineN);
     mix((uint32_t)cacheKlineN);
